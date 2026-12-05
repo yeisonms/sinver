@@ -16,7 +16,12 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { classifyPaymentMethod, getPaymentBadgeClasses } from "@/lib/deliveryUtils";
+import {
+  classifyPaymentMethod,
+  getPaymentBadgeClasses,
+  isMixedPaymentLabel,
+  resolveOrderPaymentSplits,
+} from "@/lib/deliveryUtils";
 import type { Order, OrderItem } from "@/types/database";
 
 type PeriodType = "diario" | "semanal" | "mensual" | "rango";
@@ -119,6 +124,41 @@ export default function SalesTab() {
   const profileMap = useMemo(() => Object.fromEntries(profiles.map((p) => [p.id, p.full_name])), [profiles]);
   const tableMap = useMemo(() => Object.fromEntries(tables.map((t) => [t.id, t.name])), [tables]);
 
+  const closedOrderIdsKey = useMemo(
+    () =>
+      orders
+        .filter((o) => ["cerrado", "entregado"].includes(o.status))
+        .map((o) => o.id)
+        .sort()
+        .join(","),
+    [orders]
+  );
+
+  const { data: salesPayments = [] } = useQuery({
+    queryKey: ["sales-payments", from.toISOString(), to.toISOString(), closedOrderIdsKey],
+    queryFn: async () => {
+      const ids = closedOrderIdsKey ? closedOrderIdsKey.split(",") : [];
+      if (ids.length === 0) return [];
+      const { data, error } = await supabase
+        .from("payments")
+        .select("order_id, amount, method")
+        .in("order_id", ids);
+      if (error) throw error;
+      return (data ?? []) as { order_id: string; amount: number; method: string | null }[];
+    },
+    enabled: closedOrderIdsKey.length > 0,
+  });
+
+  const paymentsByOrderId = useMemo(() => {
+    const map = new Map<string, { method: string | null; amount: number }[]>();
+    for (const p of salesPayments) {
+      if (!p.order_id) continue;
+      if (!map.has(p.order_id)) map.set(p.order_id, []);
+      map.get(p.order_id)!.push({ method: p.method, amount: Number(p.amount) || 0 });
+    }
+    return map;
+  }, [salesPayments]);
+
   const filtered = useMemo(() => {
     let result = orders;
     if (statusFilter !== "all") {
@@ -135,9 +175,16 @@ export default function SalesTab() {
         (o) => o.delivery_person_id === waiterFilter || o.waiter_id === waiterFilter
       );
     }
-    if (paymentFilter !== "all") result = result.filter((o) => o.payment_method?.toLowerCase() === paymentFilter.toLowerCase());
+    if (paymentFilter !== "all") {
+      const target = paymentFilter.toLowerCase();
+      result = result.filter((o) => {
+        if (o.payment_method?.toLowerCase() === target) return true;
+        const splits = paymentsByOrderId.get(o.id);
+        return splits ? splits.some((s) => s.method?.toLowerCase() === target) : false;
+      });
+    }
     return result;
-  }, [orders, statusFilter, typeFilter, waiterFilter, paymentFilter]);
+  }, [orders, statusFilter, typeFilter, waiterFilter, paymentFilter, paymentsByOrderId]);
 
   const kpis = useMemo(() => {
     const count = filtered.length;
@@ -148,10 +195,28 @@ export default function SalesTab() {
     let credito = 0;
     for (const o of filtered) {
       if (!["cerrado", "entregado"].includes(o.status)) continue;
-      const cat = classifyPaymentMethod(o.payment_method);
-      if (cat === "efectivo") efectivo += o.total_amount;
-      else if (cat === "credito") credito += o.total_amount;
-      else transferencia += o.total_amount;
+      const orderPays = paymentsByOrderId.get(o.id);
+      if (orderPays && orderPays.length > 0) {
+        // Si el filtro es por un método específico, sumar solo ese método o todos los del pedido según corresponda
+        const tipToDiscount = Number(o.tip_amount) || 0;
+        const sumPays = orderPays.reduce((acc, p) => acc + p.amount, 0);
+        const ratio =
+          sumPays > 0 && tipToDiscount > 0 && Math.round(sumPays) === Math.round(o.total_amount + tipToDiscount)
+            ? o.total_amount / sumPays
+            : 1;
+        for (const p of orderPays) {
+          const val = Math.round(p.amount * ratio);
+          const cat = classifyPaymentMethod(p.method);
+          if (cat === "efectivo") efectivo += val;
+          else if (cat === "credito") credito += val;
+          else transferencia += val;
+        }
+      } else {
+        const cat = classifyPaymentMethod(o.payment_method);
+        if (cat === "efectivo") efectivo += o.total_amount;
+        else if (cat === "credito") credito += o.total_amount;
+        else transferencia += o.total_amount;
+      }
     }
     return {
       count,
@@ -163,7 +228,7 @@ export default function SalesTab() {
       credito,
       total: totalMoney,
     };
-  }, [filtered]);
+  }, [filtered, paymentsByOrderId]);
 
   const selectedOrder = filtered.find((o) => o.id === selectedOrderId);
 
@@ -334,6 +399,17 @@ export default function SalesTab() {
               { label: "Tipo", value: typeLabels[selectedOrder.type] ?? selectedOrder.type },
               { label: "Estado", value: statusLabel(selectedOrder.status) },
               { label: "Medio de pago", value: selectedOrder.payment_method ?? "—" },
+              ...(paymentsByOrderId.get(selectedOrder.id) &&
+              paymentsByOrderId.get(selectedOrder.id)!.length > 1
+                ? resolveOrderPaymentSplits(
+                    selectedOrder,
+                    paymentsByOrderId.get(selectedOrder.id),
+                    true
+                  ).map((s) => ({
+                    label: `↳ ${s.method}`,
+                    value: `$${Math.round(s.amount).toLocaleString("es-CO")}`,
+                  }))
+                : []),
               { label: "Mesa", value: selectedOrder.table_id ? tableMap[selectedOrder.table_id] ?? "" : "" },
               { label: "Personas", value: String(selectedOrder.diner_count ?? 1) },
               {
@@ -462,8 +538,8 @@ export default function SalesTab() {
                 <TableCell className="hidden md:table-cell">{o.client_name ?? ""}</TableCell>
                 <TableCell>
                   {o.payment_method ? (
-                    <span className={cn("inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border capitalize", getPaymentBadgeClasses(o.payment_method))}>
-                      {o.payment_method}
+                    <span className={cn("inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold border", getPaymentBadgeClasses(o.payment_method))}>
+                      {isMixedPaymentLabel(o.payment_method) ? "🔀 Mixto" : o.payment_method}
                     </span>
                   ) : (
                     <span className="text-muted-foreground text-[11px]">—</span>

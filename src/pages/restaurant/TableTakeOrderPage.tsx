@@ -279,12 +279,18 @@ export default function TableTakeOrderPage() {
 
       const openRegisterId = openRegisters?.[0]?.id ?? null;
 
-      const { error: payErr } = await supabase.from("payments").insert({
+      const paymentRows = (
+        (data as any).splits && (data as any).splits.length > 0
+          ? (data as any).splits
+          : [{ method: data.paymentMethod, amount: data.grandTotal }]
+      ).map((s: { method: string; amount: number }) => ({
         order_id: targetOrder.id,
         cash_register_id: openRegisterId,
-        amount: data.grandTotal,
-        method: data.paymentMethod,
-      });
+        amount: s.amount,
+        method: s.method,
+      }));
+
+      const { error: payErr } = await supabase.from("payments").insert(paymentRows);
       if (payErr) throw payErr;
 
       // Ensure we hit the database to calculate total_amount directly for the specific order.

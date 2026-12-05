@@ -69,6 +69,8 @@ export interface ReconcileOrderRow {
   status: string;
   client_name: string | null;
   payment_method: string;
+  is_mixed_payment?: boolean;
+  order_full_total?: number;
   transfer_amount: number;
   tip_amount: number;
   created_at: string;
@@ -654,6 +656,15 @@ export function TransferReconciliationDialog({
                                     <div className="font-bold text-sm">
                                       ${row.transfer_amount.toLocaleString("es-CO")}
                                     </div>
+                                    {row.is_mixed_payment && (
+                                      <div className="text-[10px] font-semibold text-sky-700">
+                                        🔀 Parte transf. (Total $
+                                        {(row.order_full_total ?? row.transfer_amount).toLocaleString(
+                                          "es-CO"
+                                        )}
+                                        )
+                                      </div>
+                                    )}
                                     {row.tip_amount > 0 && (
                                       <div className="text-[10px] text-muted-foreground">
                                         +${row.tip_amount.toLocaleString("es-CO")} propina efec.

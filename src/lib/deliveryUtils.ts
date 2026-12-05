@@ -2,9 +2,30 @@ import type { Order } from "@/types/database";
 
 export type PaymentCategory = "efectivo" | "transferencia" | "credito";
 
+export interface PaymentSplit {
+  method: string;
+  amount: number;
+}
+
+export function isMixedPaymentLabel(method: string | null | undefined): boolean {
+  if (!method) return false;
+  const low = method.toLowerCase().trim();
+  return low.startsWith("mixto") || low.includes(" + ");
+}
+
+export function formatSplitsSummary(splits: PaymentSplit[]): string {
+  const valid = splits.filter((s) => s.amount > 0 && s.method.trim());
+  if (valid.length === 0) return "Efectivo";
+  if (valid.length === 1) return valid[0].method;
+  const parts = valid.map(
+    (s) => `${s.method} $${Math.round(s.amount).toLocaleString("es-CO")}`
+  );
+  return `Mixto (${parts.join(" + ")})`;
+}
+
 /**
- * Clasifica cualquier nombre de método de pago configurado en el restaurante
- * en una de las 3 bolsas operativas del cuadre de domiciliarios:
+ * Clasifica cualquier nombre de método de pago individual configurado en el restaurante
+ * en una de las 3 bolsas operativas del cuadre:
  * - Efectivo
  * - Transferencia (Nequi, Daviplata, Bancolombia, QR, Tarjeta, etc.)
  * - Crédito (Crédito, Fiado, Por cobrar, etc.)
@@ -32,6 +53,9 @@ export function classifyPaymentMethod(method: string | null | undefined): Paymen
 }
 
 export function getPaymentBadgeClasses(method: string | null | undefined): string {
+  if (isMixedPaymentLabel(method)) {
+    return "bg-sky-100 text-sky-800 border-sky-300";
+  }
   const cat = classifyPaymentMethod(method);
   if (cat === "efectivo") {
     return "bg-emerald-100 text-emerald-800 border-emerald-300";
@@ -40,6 +64,42 @@ export function getPaymentBadgeClasses(method: string | null | undefined): strin
     return "bg-amber-100 text-amber-800 border-amber-300";
   }
   return "bg-violet-100 text-violet-800 border-violet-300";
+}
+
+/**
+ * Devuelve las líneas reales de pago de una orden.
+ * Prioriza los registros en `public.payments` (donde cada método del pago mixto
+ * tiene su propia fila y monto exacto), con respaldo al campo `orders.payment_method`.
+ */
+export function resolveOrderPaymentSplits(
+  order: {
+    total_amount?: number | null;
+    tip_amount?: number | null;
+    payment_method?: string | null;
+  },
+  orderPayments?: { method: string | null; amount: number }[],
+  includeTipInFallback = true
+): PaymentSplit[] {
+  if (orderPayments && orderPayments.length > 0) {
+    const valid = orderPayments
+      .map((p) => ({
+        method: p.method || "Efectivo",
+        amount: Number(p.amount) || 0,
+      }))
+      .filter((p) => p.amount > 0);
+    if (valid.length > 0) return valid;
+  }
+
+  const fallbackTotal =
+    (Number(order.total_amount) || 0) +
+    (includeTipInFallback ? Number(order.tip_amount) || 0 : 0);
+
+  return [
+    {
+      method: order.payment_method || "Efectivo",
+      amount: fallbackTotal,
+    },
+  ];
 }
 
 /**
@@ -53,8 +113,6 @@ export function getDeliveryPersonId(
   if (order.delivery_person_id) return order.delivery_person_id;
   if (!order.waiter_id) return null;
   if (roleByProfileId) {
-    // Si conocemos los roles y el waiter_id es un domiciliario, lo retornamos directamente;
-    // si fue tomado por cajero/admin y no hay delivery_person_id, igual sirve como respaldo solo si no hay otro dato.
     if (roleByProfileId[order.waiter_id] === "domiciliario") {
       return order.waiter_id;
     }
@@ -69,7 +127,9 @@ export function getDeliveryPersonId(
  */
 export function playDeliveryCompletedSound() {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;

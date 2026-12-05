@@ -69,7 +69,12 @@ export default function CounterPage() {
   const checkoutActiveItems = checkoutItems.filter((i) => i.status !== "cancelado");
   const consumedTotal = checkoutActiveItems.reduce((s, i) => s + i.quantity * i.unit_price, 0);
 
-  const handleCheckout = async (data: { tipAmount: number; paymentMethod: string; grandTotal: number }) => {
+  const handleCheckout = async (data: {
+    tipAmount: number;
+    paymentMethod: string;
+    grandTotal: number;
+    splits?: { method: string; amount: number }[];
+  }) => {
     if (!checkoutOrder) return;
     setClosing(true);
     try {
@@ -81,12 +86,18 @@ export default function CounterPage() {
         .limit(1);
       const openRegisterId = openRegisters?.[0]?.id ?? null;
 
-      const { error: payErr } = await supabase.from("payments").insert({
+      const paymentRows = (
+        data.splits && data.splits.length > 0
+          ? data.splits
+          : [{ method: data.paymentMethod, amount: data.grandTotal }]
+      ).map((s) => ({
         order_id: checkoutOrder.id,
         cash_register_id: openRegisterId,
-        amount: data.grandTotal,
-        method: data.paymentMethod,
-      });
+        amount: s.amount,
+        method: s.method,
+      }));
+
+      const { error: payErr } = await supabase.from("payments").insert(paymentRows);
       if (payErr) throw payErr;
 
       const { error: orderErr } = await supabase

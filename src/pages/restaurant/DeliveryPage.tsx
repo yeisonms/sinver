@@ -212,7 +212,12 @@ export default function DeliveryPage() {
     }
   };
 
-  const handleCheckout = async (data: { tipAmount: number; paymentMethod: string; grandTotal: number }) => {
+  const handleCheckout = async (data: {
+    tipAmount: number;
+    paymentMethod: string;
+    grandTotal: number;
+    splits?: { method: string; amount: number }[];
+  }) => {
     if (!checkoutOrder) return;
     setClosing(true);
     try {
@@ -227,12 +232,18 @@ export default function DeliveryPage() {
         .limit(1);
       const openRegisterId = openRegisters?.[0]?.id ?? null;
 
-      const { error: payErr } = await supabase.from("payments").insert({
+      const paymentRows = (
+        data.splits && data.splits.length > 0
+          ? data.splits
+          : [{ method: data.paymentMethod, amount: data.grandTotal }]
+      ).map((s) => ({
         order_id: checkoutOrder.id,
         cash_register_id: openRegisterId,
-        amount: data.grandTotal,
-        method: data.paymentMethod,
-      });
+        amount: s.amount,
+        method: s.method,
+      }));
+
+      const { error: payErr } = await supabase.from("payments").insert(paymentRows);
       if (payErr) throw payErr;
 
       // Si quien cierra el pedido desde su celular tiene rol "domiciliario", se auto-asigna como repartidor de la entrega

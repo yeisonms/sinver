@@ -23,6 +23,8 @@ import {
   classifyPaymentMethod,
   getDeliveryPersonId,
   getPaymentBadgeClasses,
+  isMixedPaymentLabel,
+  resolveOrderPaymentSplits,
 } from "@/lib/deliveryUtils";
 import type { Order, OrderItem } from "@/types/database";
 import { Button } from "@/components/ui/button";
@@ -135,6 +137,46 @@ export function DeliveryControlPanel() {
     refetchInterval: 8000,
   });
 
+  const deliveredOrderIdsKey = useMemo(
+    () =>
+      dayOrders
+        .filter((o) => ["cerrado", "entregado"].includes(o.status))
+        .map((o) => o.id)
+        .sort()
+        .join(","),
+    [dayOrders]
+  );
+
+  // Pagos desglosados en public.payments para soportar Pago Mixto al peso exacto
+  const { data: dayPayments = [] } = useQuery({
+    queryKey: ["delivery-payments", fromIso, deliveredOrderIdsKey],
+    queryFn: async () => {
+      const ids = deliveredOrderIdsKey ? deliveredOrderIdsKey.split(",") : [];
+      if (ids.length === 0) return [];
+      const { data, error } = await supabase
+        .from("payments")
+        .select("order_id, amount, method")
+        .in("order_id", ids);
+      if (error) throw error;
+      return (data ?? []) as {
+        order_id: string;
+        amount: number;
+        method: string | null;
+      }[];
+    },
+    enabled: deliveredOrderIdsKey.length > 0,
+  });
+
+  const paymentsByOrderId = useMemo(() => {
+    const map = new Map<string, { method: string | null; amount: number }[]>();
+    for (const p of dayPayments) {
+      if (!p.order_id) continue;
+      if (!map.has(p.order_id)) map.set(p.order_id, []);
+      map.get(p.order_id)!.push({ method: p.method, amount: Number(p.amount) || 0 });
+    }
+    return map;
+  }, [dayPayments]);
+
   // Items para modal de detalle rápido
   const { data: detailItems = [], isLoading: loadingDetailItems } = useQuery<OrderItem[]>({
     queryKey: ["order-items-control", detailOrder?.id],
@@ -229,27 +271,29 @@ export function DeliveryControlPanel() {
     const pendingSettleIds: string[] = [];
 
     for (const o of delivered) {
-      const amount = (Number(o.total_amount) || 0) + (Number(o.tip_amount) || 0);
-      const cat = classifyPaymentMethod(o.payment_method);
+      const splits = resolveOrderPaymentSplits(o, paymentsByOrderId.get(o.id), true);
       const isSettled = !!o.delivery_settled;
 
-      totalGeneral += amount;
       enviosTotal += Number(o.delivery_fee) || 0;
 
       if (!isSettled) {
         pendingSettleIds.push(o.id);
       }
 
-      if (cat === "efectivo") {
-        efectivoTotal += amount;
-        if (!isSettled) efectivoPendiente += amount;
-      } else if (cat === "credito") {
-        creditoTotal += amount;
-      } else {
-        transferenciaTotal += amount;
-        const label = o.payment_method || "Transferencia";
-        transferMethodsBreakdown[label] =
-          (transferMethodsBreakdown[label] || 0) + amount;
+      for (const s of splits) {
+        totalGeneral += s.amount;
+        const cat = classifyPaymentMethod(s.method);
+        if (cat === "efectivo") {
+          efectivoTotal += s.amount;
+          if (!isSettled) efectivoPendiente += s.amount;
+        } else if (cat === "credito") {
+          creditoTotal += s.amount;
+        } else {
+          transferenciaTotal += s.amount;
+          const label = s.method || "Transferencia";
+          transferMethodsBreakdown[label] =
+            (transferMethodsBreakdown[label] || 0) + s.amount;
+        }
       }
     }
 
@@ -265,7 +309,7 @@ export function DeliveryControlPanel() {
       transferMethodsBreakdown,
       pendingSettleIds,
     };
-  }, [scopedOrders]);
+  }, [scopedOrders, paymentsByOrderId]);
 
   // Resumen rápido por cada domiciliario (visible para Caja/Admin cuando ve "Todos")
   const perDriverSummary = useMemo(() => {
@@ -306,15 +350,17 @@ export function DeliveryControlPanel() {
       const entry = map.get(dId)!;
       if (["cerrado", "entregado"].includes(o.status)) {
         entry.delivered += 1;
-        const amount = (Number(o.total_amount) || 0) + (Number(o.tip_amount) || 0);
-        const cat = classifyPaymentMethod(o.payment_method);
-        if (cat === "efectivo") {
-          entry.efectivo += amount;
-          if (!o.delivery_settled) entry.efectivoPendiente += amount;
-        } else if (cat === "credito") {
-          entry.credito += amount;
-        } else {
-          entry.transferencia += amount;
+        const splits = resolveOrderPaymentSplits(o, paymentsByOrderId.get(o.id), true);
+        for (const s of splits) {
+          const cat = classifyPaymentMethod(s.method);
+          if (cat === "efectivo") {
+            entry.efectivo += s.amount;
+            if (!o.delivery_settled) entry.efectivoPendiente += s.amount;
+          } else if (cat === "credito") {
+            entry.credito += s.amount;
+          } else {
+            entry.transferencia += s.amount;
+          }
         }
       } else {
         entry.inRoute += 1;
@@ -326,7 +372,7 @@ export function DeliveryControlPanel() {
       if (b.driverId === "unassigned") return -1;
       return b.delivered - a.delivered;
     });
-  }, [dayOrders, isDriverOnly, profileNameMap, profileRoleMap]);
+  }, [dayOrders, isDriverOnly, profileNameMap, profileRoleMap, paymentsByOrderId]);
 
   // Filtrar filas de la tabla según subfiltros (Estado, Tipo de pago, Liquidación, Búsqueda)
   const filteredRows = useMemo(() => {
@@ -337,7 +383,8 @@ export function DeliveryControlPanel() {
 
       if (paymentCategoryFilter !== "all") {
         if (!isDelivered) return false;
-        if (classifyPaymentMethod(o.payment_method) !== paymentCategoryFilter) {
+        const splits = resolveOrderPaymentSplits(o, paymentsByOrderId.get(o.id), true);
+        if (!splits.some((s) => classifyPaymentMethod(s.method) === paymentCategoryFilter)) {
           return false;
         }
       }
@@ -370,6 +417,7 @@ export function DeliveryControlPanel() {
     search,
     profileRoleMap,
     profileNameMap,
+    paymentsByOrderId,
   ]);
 
   return (
@@ -793,14 +841,40 @@ export function DeliveryControlPanel() {
                       </TableCell>
                       <TableCell>
                         {isDelivered ? (
-                          <span
-                            className={cn(
-                              "inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold border capitalize",
-                              getPaymentBadgeClasses(o.payment_method)
-                            )}
-                          >
-                            {o.payment_method || "Efectivo"}
-                          </span>
+                          (() => {
+                            const splits = resolveOrderPaymentSplits(
+                              o,
+                              paymentsByOrderId.get(o.id),
+                              true
+                            );
+                            if (splits.length > 1 || isMixedPaymentLabel(o.payment_method)) {
+                              return (
+                                <div className="space-y-0.5">
+                                  <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border bg-sky-100 text-sky-800 border-sky-300">
+                                    🔀 Pago Mixto
+                                  </span>
+                                  <div className="text-[10px] text-muted-foreground leading-tight">
+                                    {splits
+                                      .map(
+                                        (s) =>
+                                          `${s.method}: $${Math.round(s.amount).toLocaleString("es-CO")}`
+                                      )
+                                      .join(" • ")}
+                                  </div>
+                                </div>
+                              );
+                            }
+                            return (
+                              <span
+                                className={cn(
+                                  "inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold border capitalize",
+                                  getPaymentBadgeClasses(splits[0]?.method || o.payment_method)
+                                )}
+                              >
+                                {splits[0]?.method || o.payment_method || "Efectivo"}
+                              </span>
+                            );
+                          })()
                         ) : (
                           <span className="text-[11px] text-muted-foreground">
                             Pendiente al entregar
@@ -935,16 +1009,41 @@ export function DeliveryControlPanel() {
                   </div>
                 )}
                 {["cerrado", "entregado"].includes(detailOrder.status) && (
-                  <div className="flex justify-between items-center pt-1">
-                    <span className="text-muted-foreground">Método de pago:</span>
-                    <span
-                      className={cn(
-                        "px-2.5 py-0.5 rounded-full text-xs font-bold border capitalize",
-                        getPaymentBadgeClasses(detailOrder.payment_method)
-                      )}
-                    >
-                      {detailOrder.payment_method || "Efectivo"}
-                    </span>
+                  <div className="pt-1 space-y-1">
+                    <div className="flex justify-between items-center">
+                      <span className="text-muted-foreground">Método de pago:</span>
+                      <span
+                        className={cn(
+                          "px-2.5 py-0.5 rounded-full text-xs font-bold border",
+                          getPaymentBadgeClasses(detailOrder.payment_method)
+                        )}
+                      >
+                        {isMixedPaymentLabel(detailOrder.payment_method)
+                          ? "🔀 Pago Mixto"
+                          : detailOrder.payment_method || "Efectivo"}
+                      </span>
+                    </div>
+                    {(() => {
+                      const splits = resolveOrderPaymentSplits(
+                        detailOrder,
+                        paymentsByOrderId.get(detailOrder.id),
+                        true
+                      );
+                      if (splits.length <= 1) return null;
+                      return (
+                        <div className="rounded-md bg-sky-50 border border-sky-200 p-2 space-y-1">
+                          {splits.map((s, idx) => (
+                            <div
+                              key={idx}
+                              className="flex justify-between text-[11px] font-semibold text-sky-900"
+                            >
+                              <span className="capitalize">{s.method}</span>
+                              <span>${Math.round(s.amount).toLocaleString("es-CO")}</span>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>

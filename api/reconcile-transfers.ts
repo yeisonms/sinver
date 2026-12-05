@@ -93,6 +93,7 @@ function isTransferMethod(method: string | null | undefined): boolean {
     .trim();
 
   if (!norm) return false;
+  if (norm.startsWith("mixto") || norm.includes(" + ")) return false;
   if (norm.includes("efectivo") || norm === "cash") return false;
   if (
     norm.includes("credito") ||
@@ -452,39 +453,40 @@ export default async function handler(req: any, res: any) {
       throw new Error(`Error consultando pedidos en Sinver: ${ordersError.message}`);
     }
 
-    // Filtrar pedidos pagados por transferencia (excluye pedidos cuyo cierre pasó después de medianoche al día siguiente)
+    // Filtrar pedidos válidos del turno (excluye cierres posteriores a medianoche)
     const shiftMidnightEndMs = Date.parse(`${shiftDate}T23:59:59.999-05:00`);
-    const transferOrders = (sinverOrdersRaw ?? []).filter((o: any) => {
-      if (!isTransferMethod(o.payment_method)) return false;
+    const shiftOrders = (sinverOrdersRaw ?? []).filter((o: any) => {
       if (o.closed_at && Date.parse(o.closed_at) > shiftMidnightEndMs) return false;
       return true;
     });
 
-    const orderIds = transferOrders.map((o: any) => o.id);
+    const shiftOrderIds = shiftOrders.map((o: any) => o.id);
 
-    // Consultar payments de esos pedidos, perfiles y conciliaciones guardadas
+    // Consultar todos los payments del turno (soporta Pago Único y Pago Mixto), perfiles y conciliaciones guardadas
     const [paymentsRes, profilesRes, reconciliationsRes] = await Promise.all([
-      orderIds.length > 0
+      shiftOrderIds.length > 0
         ? sinverClient
             .from("payments")
             .select("id, order_id, amount, method, created_at")
-            .in("order_id", orderIds)
+            .in("order_id", shiftOrderIds)
             .order("created_at", { ascending: true })
         : Promise.resolve({ data: [], error: null }),
       sinverClient.from("profiles").select("id, full_name, role"),
-      orderIds.length > 0
+      shiftOrderIds.length > 0
         ? sinverClient
             .from("transfer_reconciliations")
             .select("*")
-            .in("order_id", orderIds)
+            .in("order_id", shiftOrderIds)
         : Promise.resolve({ data: [], error: null }),
     ]);
 
-    const paymentByOrderId = new Map<string, any>();
+    const paymentsByOrderId = new Map<string, any[]>();
     for (const p of paymentsRes.data ?? []) {
-      if (!paymentByOrderId.has(p.order_id)) {
-        paymentByOrderId.set(p.order_id, p);
+      if (!p.order_id) continue;
+      if (!paymentsByOrderId.has(p.order_id)) {
+        paymentsByOrderId.set(p.order_id, []);
       }
+      paymentsByOrderId.get(p.order_id)!.push(p);
     }
 
     const profileMap = new Map<string, { full_name: string; role: string }>();
@@ -509,28 +511,57 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    // Preparar estructura normalizada de pedidos de transferencia de Sinver
+    // Preparar estructura normalizada de pedidos que tienen pago (total o parcial) por transferencia
     const notifById = new Map<string, NormalizedNotification>(
       validNotifications.map((n) => [n.id, n])
     );
 
-    const preparedOrders = transferOrders.map((o: any) => {
-      const payment = paymentByOrderId.get(o.id) || null;
+    const preparedOrders: any[] = [];
+    for (const o of shiftOrders) {
+      const orderPayments = paymentsByOrderId.get(o.id) || [];
       const rawOrderTotal = Math.round(Number(o.total_amount || 0));
       const rawTip = Math.round(Number(o.tip_amount || 0));
-      const rawPaymentAmount = payment ? Math.round(Number(payment.amount || 0)) : null;
 
-      // Regla de negocio: las propinas se pagan en efectivo aparte y NO hacen parte de la transferencia.
-      // En Sinver, payments.amount suele guardar (total_amount + tip_amount), así que descontamos tip_amount si viene sumada.
-      const transferAmount =
-        rawPaymentAmount !== null
-          ? rawTip > 0 && rawPaymentAmount === rawOrderTotal + rawTip
-            ? rawOrderTotal
-            : rawPaymentAmount
-          : rawOrderTotal;
+      let transferAmount = 0;
+      let isMixedPayment = false;
+      let transferMethodLabel = (o.payment_method as string | null) || "Transferencia";
+      let paymentReferenceIso = o.closed_at || o.created_at;
+
+      if (orderPayments.length > 0) {
+        const transferRows = orderPayments.filter(
+          (p) => isTransferMethod(p.method) && Number(p.amount) > 0
+        );
+        if (transferRows.length === 0) {
+          // Pedido pagado 100% en Efectivo o Crédito
+          continue;
+        }
+
+        isMixedPayment = orderPayments.length > 1;
+        paymentReferenceIso = transferRows[0].created_at || paymentReferenceIso;
+
+        if (isMixedPayment) {
+          // En Pago Mixto (ej. Efectivo $20.000 + Transferencia $25.000), la fila de transferencia ya trae el monto exacto transferido
+          transferAmount = Math.round(
+            transferRows.reduce((sum, r) => sum + Number(r.amount || 0), 0)
+          );
+          transferMethodLabel = transferRows.map((r) => r.method).join(" + ");
+        } else {
+          const rawPay = Math.round(Number(transferRows[0].amount || 0));
+          transferAmount =
+            rawTip > 0 && rawPay === rawOrderTotal + rawTip
+              ? rawOrderTotal
+              : rawPay;
+          transferMethodLabel = transferRows[0].method || transferMethodLabel;
+        }
+      } else {
+        // Respaldo para pedidos sin filas en payments (ej. pedido web pendiente de cierre)
+        if (!isTransferMethod(o.payment_method)) continue;
+        transferAmount = rawOrderTotal;
+      }
+
+      if (transferAmount <= 0) continue;
 
       const createdMs = Date.parse(o.created_at);
-      const paymentReferenceIso = payment?.created_at || o.closed_at || o.created_at;
       const paymentRefMs = Date.parse(paymentReferenceIso);
 
       const driverId =
@@ -543,13 +574,15 @@ export default async function handler(req: any, res: any) {
 
       const staffId = driverId || o.waiter_id || null;
 
-      return {
+      preparedOrders.push({
         id: o.id as string,
         order_number: o.order_number as number,
         type: o.type as "mesa" | "domicilio" | "recoger",
         status: o.status as string,
         client_name: (o.client_name as string | null) || null,
-        payment_method: (o.payment_method as string | null) || "Transferencia",
+        payment_method: transferMethodLabel,
+        is_mixed_payment: isMixedPayment,
+        order_full_total: rawOrderTotal,
         transfer_amount: transferAmount,
         tip_amount: rawTip,
         created_at: o.created_at as string,
@@ -561,8 +594,8 @@ export default async function handler(req: any, res: any) {
         delivery_person_id: driverId as string | null,
         driver_name: driverId ? profileMap.get(driverId)?.full_name || null : null,
         staff_name: staffId ? profileMap.get(staffId)?.full_name || null : null,
-      };
-    });
+      });
+    }
 
     // ============================================================================
     // 5. ALGORITMO DE CRUCE 1 A 1
