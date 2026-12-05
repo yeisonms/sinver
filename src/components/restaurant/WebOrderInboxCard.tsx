@@ -12,6 +12,7 @@ import { formatDistanceToNow } from "date-fns";
 import { es } from "date-fns/locale";
 import type { Order } from "@/types/database";
 import { useAudioStore } from "@/hooks/useAudioStore";
+import { formatWhatsAppPhone } from "@/lib/deliveryUtils";
 
 const REJECT_REASONS = [
   "Producto Agotado",
@@ -76,9 +77,9 @@ export function WebOrderInboxCard({ order, restaurantName, compact }: Props) {
   };
 
   const handleWhatsApp = () => {
-    const phone = order.delivery_phone?.replace(/\D/g, "") || "";
+    const phone = formatWhatsAppPhone(order.delivery_phone);
     if (!phone) {
-      toast.error("Este pedido no tiene teléfono registrado");
+      toast.error("Este pedido no tiene un teléfono válido registrado");
       return;
     }
     const deliveryType = order.type === "domicilio" ? "Domicilio" : "Retiro en local";
@@ -88,9 +89,9 @@ export function WebOrderInboxCard({ order, restaurantName, compact }: Props) {
   };
 
   const handleWhatsAppReject = () => {
-    const phone = order.delivery_phone?.replace(/\D/g, "") || "";
+    const phone = formatWhatsAppPhone(order.delivery_phone);
     if (!phone) {
-      toast.error("Este pedido no tiene teléfono registrado");
+      toast.error("Este pedido no tiene un teléfono válido registrado");
       return;
     }
     if (!rejectReason) {

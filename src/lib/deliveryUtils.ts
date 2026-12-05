@@ -122,6 +122,74 @@ export function getDeliveryPersonId(
 }
 
 /**
+ * Normaliza un número telefónico para enlaces `https://wa.me/`.
+ * Si es un celular colombiano de 10 dígitos que inicia por 3 (ej. 3001234567),
+ * le antepone automáticamente el indicativo 57 para que WhatsApp lo abra sin error.
+ */
+export function formatWhatsAppPhone(rawPhone: string | null | undefined): string | null {
+  if (!rawPhone) return null;
+  let digits = rawPhone.replace(/\D/g, "");
+  if (!digits) return null;
+  if (digits.startsWith("00")) {
+    digits = digits.slice(2);
+  }
+  if (digits.length === 10 && digits.startsWith("3")) {
+    digits = `57${digits}`;
+  }
+  return digits.length >= 10 ? digits : null;
+}
+
+/**
+ * Construye el enlace `https://wa.me/...` con el mensaje precargado del domiciliario
+ * avisándole al cliente que su pedido ya va en camino hacia el destino.
+ */
+export function buildDriverOnWayWhatsAppUrl(params: {
+  phone: string | null | undefined;
+  orderNumber: number;
+  clientName?: string | null;
+  deliveryAddress?: string | null;
+  totalAmount?: number | null;
+  restaurantName?: string | null;
+  items?: { quantity: number; product_name?: string }[];
+}): string | null {
+  const cleanPhone = formatWhatsAppPhone(params.phone);
+  if (!cleanPhone) return null;
+
+  const clientGreeting = params.clientName?.trim()
+    ? `¡Hola ${params.clientName.trim()}! 👋🛵`
+    : "¡Hola! 👋🛵";
+
+  const businessLine = params.restaurantName?.trim()
+    ? `\nTe escribimos de *${params.restaurantName.trim()}*.`
+    : "";
+
+  const addressLine = params.deliveryAddress?.trim()
+    ? `\n📍 *Destino:* ${params.deliveryAddress.trim()}`
+    : "";
+
+  const itemsLines =
+    params.items && params.items.length > 0
+      ? `\n\n📦 *Detalle de tu pedido:*\n` +
+        params.items
+          .map((i) => `• ${i.quantity}x ${i.product_name || "Producto"}`)
+          .join("\n")
+      : "";
+
+  const totalLine =
+    typeof params.totalAmount === "number" && params.totalAmount > 0
+      ? `\n💰 *Total:* $${Math.round(params.totalAmount).toLocaleString("es-CO")}`
+      : "";
+
+  const message =
+    `${clientGreeting}${businessLine}\n\n` +
+    `Tu domicilio *Pedido #${params.orderNumber}* ya salió y se dirige hacia tu ubicación.${addressLine}` +
+    `${itemsLines}${totalLine}\n\n` +
+    `Por favor quédate muy pendiente del teléfono y de la puerta, ¡ya vamos en camino! 🙌`;
+
+  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
+}
+
+/**
  * Reproduce un tono corto y agradable (doble campana suave) usando Web Audio API
  * cuando un domiciliario marca un domicilio como entregado/cerrado.
  */
