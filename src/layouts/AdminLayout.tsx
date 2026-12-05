@@ -11,6 +11,7 @@ import {
   LogOut,
   Menu,
   TrendingDown,
+  Users,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -27,6 +28,7 @@ interface NavSection {
 
 const allMainSections: NavSection[] = [
   { title: "Productos", url: "/admin/products", icon: UtensilsCrossed, match: ["/admin/products", "/admin/categories", "/admin/modifiers"] },
+  { title: "Clientes", url: "/admin/customers", icon: Users, match: ["/admin/customers"], allowedRoles: ["admin", "subadmin", "cajero"] },
   { title: "Ventas", url: "/admin/sales", icon: DollarSign, match: ["/admin/sales"], allowedRoles: ["admin"] },
   { title: "Gastos", url: "/admin/gastos", icon: TrendingDown, match: ["/admin/gastos"], allowedRoles: ["admin"] },
   { title: "Restaurante", url: "/restaurant/counter", icon: ShoppingCart, match: ["/restaurant"] },
@@ -55,6 +57,9 @@ const subTabs: Record<string, { title: string; url: string }[]> = {
   ],
   "/admin/sales": [
     { title: "Ventas", url: "/admin/sales" },
+  ],
+  "/admin/customers": [
+    { title: "Clientes", url: "/admin/customers" },
   ],
   "/admin/gastos": [
     { title: "Gastos", url: "/admin/gastos" },
@@ -116,6 +121,7 @@ const mobileNavItems = [
   { title: "Mostrador", url: "/restaurant/counter", icon: ShoppingCart, emoji: "🛍️" },
   { title: "Mesas", url: "/restaurant/tables", icon: UtensilsCrossed, emoji: "🍽️" },
   { title: "Domicilios", url: "/restaurant/delivery", icon: UtensilsCrossed, emoji: "🛵" },
+  { title: "Clientes", url: "/admin/customers", icon: Users, emoji: "👥", allowedRoles: ["admin", "subadmin", "cajero"] as string[] },
   { title: "Ventas", url: "/admin/sales", icon: DollarSign, emoji: "💰", allowedRoles: ["admin"] as string[] },
 ];
 

@@ -126,7 +126,9 @@ export interface Customer {
   id: string;
   name: string;
   phone: string | null;
+  address?: string | null;
   notes: string | null;
+  created_at?: string;
 }
 
 export interface PaymentMethod {

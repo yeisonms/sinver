@@ -2,7 +2,7 @@ import { useState, useMemo } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { NavLink } from "@/components/NavLink";
 import { useAuth } from "@/contexts/AuthContext";
-import { LogOut, ArrowLeft, Menu, RefreshCw, UtensilsCrossed, Monitor, Truck, Settings, DollarSign } from "lucide-react";
+import { LogOut, ArrowLeft, Menu, RefreshCw, UtensilsCrossed, Monitor, Truck, DollarSign, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -27,6 +27,7 @@ const mobileNavItems: MobileNavItem[] = [
   { title: "Mesas", url: "/restaurant/tables", icon: UtensilsCrossed, emoji: "🍽️" },
   { title: "Mostrador", url: "/restaurant/counter", icon: Monitor, emoji: "🛍️" },
   { title: "Domicilios", url: "/restaurant/delivery", icon: Truck, emoji: "🛵" },
+  { title: "Clientes", url: "/admin/customers", icon: Users, emoji: "👥", allowedRoles: ["admin", "subadmin", "cajero"] },
   { title: "Ventas", url: "/admin/sales", icon: DollarSign, emoji: "💰", allowedRoles: ["admin"] },
 ];
 
