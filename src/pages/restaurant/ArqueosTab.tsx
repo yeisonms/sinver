@@ -2,22 +2,33 @@ import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
 import { format, startOfDay, endOfDay, differenceInMinutes } from "date-fns";
 import {
   CalendarIcon,
   Loader2,
   Printer,
-  Trash2,
   ArrowLeft,
   Smartphone,
   Banknote,
   CreditCard,
+  CheckCircle2,
+  AlertTriangle,
 } from "lucide-react";
 import { TransferReconciliationDialog } from "@/components/restaurant/TransferReconciliationDialog";
-import { classifyPaymentMethod } from "@/lib/deliveryUtils";
+import { printCashRegisterSummary } from "@/lib/printableSummary";
+import {
+  computeCashRegisterBreakdown,
+  computeCashDifference,
+  type CashRegisterRecord,
+  type RegisterPaymentInput,
+  type RegisterExpenseInput,
+  type CashRegisterBreakdown,
+} from "@/lib/cashRegister";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
@@ -40,117 +51,18 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "sonner";
 
-interface CashRegister {
-  id: string;
-  opened_at: string;
-  closed_at: string | null;
-  opened_by: string | null;
-  start_amount: number;
-  end_amount: number | null;
-  total_sold: number;
-  total_withdrawn: number;
-  difference: number | null;
-  status: string;
-}
-
-interface RegisterPaymentRow {
-  cash_register_id: string | null;
-  amount: number;
-  method: string | null;
-}
-
-interface RegisterExpenseRow {
-  cash_register_id: string | null;
-  amount: number;
-  payment_method: string | null;
-}
-
-interface RegisterBreakdown {
-  cashSold: number;
-  transferSold: number;
-  creditSold: number;
-  totalSalesAllMethods: number;
-  transferByMethod: Record<string, number>;
-  cashWithdrawn: number;
-  otherWithdrawn: number;
-  expectedCash: number;
-  hasPaymentRows: boolean;
-}
-
-function computeRegisterBreakdown(
-  r: CashRegister,
-  payments: RegisterPaymentRow[],
-  expenses: RegisterExpenseRow[]
-): RegisterBreakdown {
-  const hasPaymentRows = payments.length > 0;
-  let cashSold = 0;
-  let transferSold = 0;
-  let creditSold = 0;
-  const transferByMethod: Record<string, number> = {};
-
-  if (hasPaymentRows) {
-    for (const p of payments) {
-      const amt = Number(p.amount) || 0;
-      const cat = classifyPaymentMethod(p.method);
-      if (cat === "efectivo") {
-        cashSold += amt;
-      } else if (cat === "credito") {
-        creditSold += amt;
-      } else {
-        transferSold += amt;
-        const label = p.method || "Transferencia";
-        transferByMethod[label] = (transferByMethod[label] || 0) + amt;
-      }
-    }
-  } else {
-    // Respaldo para arqueos históricos antiguos que no tengan filas asociadas en payments
-    cashSold = Number(r.total_sold) || 0;
-  }
-
-  let cashWithdrawn = 0;
-  let otherWithdrawn = 0;
-
-  if (expenses.length > 0) {
-    for (const e of expenses) {
-      const amt = Number(e.amount) || 0;
-      const cat = classifyPaymentMethod(e.payment_method);
-      if (cat === "efectivo") {
-        cashWithdrawn += amt;
-      } else {
-        otherWithdrawn += amt;
-      }
-    }
-  } else {
-    cashWithdrawn = Number(r.total_withdrawn) || 0;
-  }
-
-  const totalSalesAllMethods = hasPaymentRows
-    ? cashSold + transferSold + creditSold
-    : Number(r.total_sold) || 0;
-
-  // Efectivo físico esperado en el cajón = Base inicial + Ventas en Efectivo - Egresos en Efectivo
-  // (Transferencias van al banco y Crédito es cartera aparte)
-  const expectedCash = (Number(r.start_amount) || 0) + cashSold - cashWithdrawn;
-
-  return {
-    cashSold,
-    transferSold,
-    creditSold,
-    totalSalesAllMethods,
-    transferByMethod,
-    cashWithdrawn,
-    otherWithdrawn,
-    expectedCash,
-    hasPaymentRows,
-  };
-}
-
 function formatDuration(openedAt: string, closedAt: string | null): string {
   if (!closedAt) return "—";
   const mins = differenceInMinutes(new Date(closedAt), new Date(openedAt));
   const h = Math.floor(mins / 60);
   const m = mins % 60;
   return `${h}h ${m}m`;
+}
+
+function formatMoney(value: number): string {
+  const num = Math.round(Number(value || 0));
+  const sign = num < 0 ? "-" : "";
+  return `${sign}$${Math.abs(num).toLocaleString("es-CO")}`;
 }
 
 export default function ArqueosTab() {
@@ -166,9 +78,10 @@ export default function ArqueosTab() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showReconcileDialog, setShowReconcileDialog] = useState(false);
   const { user } = useAuth();
+  const { info: restaurantInfo } = useRestaurantInfo();
   const queryClient = useQueryClient();
 
-  const { data: registers = [], isLoading } = useQuery({
+  const { data: registers = [], isLoading } = useQuery<CashRegisterRecord[]>({
     queryKey: ["cash-registers", dateFrom.toISOString(), dateTo.toISOString()],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -178,70 +91,64 @@ export default function ArqueosTab() {
         .lte("opened_at", dateTo.toISOString())
         .order("opened_at", { ascending: false });
       if (error) throw error;
-      return data as CashRegister[];
+      return (data ?? []) as CashRegisterRecord[];
     },
+    refetchOnMount: "always",
   });
 
-  const registerIdsKey = useMemo(
-    () => registers.map((r) => r.id).sort().join(","),
-    [registers]
-  );
+  const registerIds = useMemo(() => registers.map((r) => r.id), [registers]);
 
-  // Consultar pagos asociados a estos arqueos para separar Efectivo vs Transferencias vs Crédito
-  const { data: registerPayments = [] } = useQuery<RegisterPaymentRow[]>({
-    queryKey: ["cash-register-payments", registerIdsKey],
+  // Pagos vinculados a los arqueos visibles (para separar Efectivo vs Transferencias vs Crédito)
+  const { data: registerPayments = [] } = useQuery<RegisterPaymentInput[]>({
+    queryKey: ["cash-register-payments", registerIds],
+    enabled: registerIds.length > 0,
     queryFn: async () => {
-      const ids = registerIdsKey ? registerIdsKey.split(",") : [];
-      if (ids.length === 0) return [];
       const { data, error } = await supabase
         .from("payments")
-        .select("cash_register_id, amount, method")
-        .in("cash_register_id", ids);
+        .select("id, cash_register_id, amount, method")
+        .in("cash_register_id", registerIds);
       if (error) throw error;
-      return (data ?? []) as RegisterPaymentRow[];
+      return (data ?? []) as RegisterPaymentInput[];
     },
-    enabled: registerIdsKey.length > 0,
+    refetchOnMount: "always",
   });
 
-  // Consultar gastos asociados a estos arqueos para descontar solo egresos en efectivo del cajón físico
-  const { data: registerExpenses = [] } = useQuery<RegisterExpenseRow[]>({
-    queryKey: ["cash-register-expenses", registerIdsKey],
+  // Egresos vinculados a los arqueos visibles (para separar egresos en efectivo vs otros medios)
+  const { data: registerExpenses = [] } = useQuery<RegisterExpenseInput[]>({
+    queryKey: ["cash-register-expenses", registerIds],
+    enabled: registerIds.length > 0,
     queryFn: async () => {
-      const ids = registerIdsKey ? registerIdsKey.split(",") : [];
-      if (ids.length === 0) return [];
       const { data, error } = await supabase
         .from("expenses")
-        .select("cash_register_id, amount, payment_method")
-        .in("cash_register_id", ids);
+        .select("id, cash_register_id, amount, payment_method")
+        .in("cash_register_id", registerIds);
       if (error) throw error;
-      return (data ?? []) as RegisterExpenseRow[];
+      return (data ?? []) as RegisterExpenseInput[];
     },
-    enabled: registerIdsKey.length > 0,
+    refetchOnMount: "always",
   });
 
-  const breakdownByRegisterId = useMemo(() => {
-    const payMap = new Map<string, RegisterPaymentRow[]>();
-    for (const p of registerPayments) {
-      if (!p.cash_register_id) continue;
-      if (!payMap.has(p.cash_register_id)) payMap.set(p.cash_register_id, []);
-      payMap.get(p.cash_register_id)!.push(p);
-    }
+  const { data: profiles = [] } = useQuery({
+    queryKey: ["all-profiles"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("profiles").select("id, full_name");
+      if (error) throw error;
+      return data as { id: string; full_name: string }[];
+    },
+  });
 
-    const expMap = new Map<string, RegisterExpenseRow[]>();
-    for (const e of registerExpenses) {
-      if (!e.cash_register_id) continue;
-      if (!expMap.has(e.cash_register_id)) expMap.set(e.cash_register_id, []);
-      expMap.get(e.cash_register_id)!.push(e);
-    }
+  const profileMap = useMemo(
+    () => Object.fromEntries(profiles.map((p) => [p.id, p.full_name])),
+    [profiles]
+  );
 
-    const result = new Map<string, RegisterBreakdown>();
+  // Desglose por cada arqueo
+  const breakdownById = useMemo(() => {
+    const map = new Map<string, CashRegisterBreakdown>();
     for (const r of registers) {
-      result.set(
-        r.id,
-        computeRegisterBreakdown(r, payMap.get(r.id) ?? [], expMap.get(r.id) ?? [])
-      );
+      map.set(r.id, computeCashRegisterBreakdown(r, registerPayments, registerExpenses));
     }
-    return result;
+    return map;
   }, [registers, registerPayments, registerExpenses]);
 
   const openCashMutation = useMutation({
@@ -274,34 +181,41 @@ export default function ArqueosTab() {
   };
 
   const closeCashMutation = useMutation({
-    mutationFn: async ({ id, amount, dateTime }: { id: string; amount: number; dateTime: string }) => {
+    mutationFn: async ({
+      id,
+      amount,
+      dateTime,
+    }: {
+      id: string;
+      amount: number;
+      dateTime: string;
+    }) => {
       const register = registers.find((r) => r.id === id);
       if (!register) throw new Error("Arqueo no encontrado");
 
-      // Consultar pagos y egresos frescos directamente de BD al momento exacto del cierre
-      const [{ data: freshPays, error: payErr }, { data: freshExps, error: expErr }] =
+      // Consultar pagos y gastos frescos del turno justo antes de cerrar para evitar desfase
+      const [{ data: freshPayments, error: pErr }, { data: freshExpenses, error: eErr }] =
         await Promise.all([
           supabase
             .from("payments")
-            .select("cash_register_id, amount, method")
+            .select("id, cash_register_id, amount, method")
             .eq("cash_register_id", id),
           supabase
             .from("expenses")
-            .select("cash_register_id, amount, payment_method")
+            .select("id, cash_register_id, amount, payment_method")
             .eq("cash_register_id", id),
         ]);
+      if (pErr) throw pErr;
+      if (eErr) throw eErr;
 
-      if (payErr) throw payErr;
-      if (expErr) throw expErr;
-
-      const freshBreakdown = computeRegisterBreakdown(
+      const freshBreakdown = computeCashRegisterBreakdown(
         register,
-        (freshPays ?? []) as RegisterPaymentRow[],
-        (freshExps ?? []) as RegisterExpenseRow[]
+        (freshPayments ?? []) as RegisterPaymentInput[],
+        (freshExpenses ?? []) as RegisterExpenseInput[]
       );
 
-      // Diferencia real de caja física = Efectivo Contado - (Base + Ventas Efectivo - Egresos Efectivo)
-      const difference = amount - freshBreakdown.expectedCash;
+      // La diferencia real de gaveta se calcula contra el EFECTIVO ESPERADO (sin transferencias ni crédito)
+      const difference = computeCashDifference(amount, freshBreakdown.expectedCashInDrawer);
 
       const { error } = await supabase
         .from("cash_registers")
@@ -318,7 +232,7 @@ export default function ArqueosTab() {
       queryClient.invalidateQueries({ queryKey: ["cash-registers"] });
       queryClient.invalidateQueries({ queryKey: ["cash-register-payments"] });
       queryClient.invalidateQueries({ queryKey: ["cash-register-expenses"] });
-      toast.success("Caja cerrada correctamente (cuadre por efectivo físico)");
+      toast.success("Caja cerrada correctamente");
       setShowCloseDialog(false);
       setEndAmount("");
     },
@@ -350,49 +264,38 @@ export default function ArqueosTab() {
     setShowOpenDialog(true);
   };
 
-  const { data: profiles = [] } = useQuery({
-    queryKey: ["all-profiles"],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("profiles").select("id, full_name");
-      if (error) throw error;
-      return data as { id: string; full_name: string }[];
-    },
-  });
-
-  const profileMap = useMemo(
-    () => Object.fromEntries(profiles.map((p) => [p.id, p.full_name])),
-    [profiles]
-  );
-
   const kpis = useMemo(() => {
     const count = registers.length;
-    let totalCashSold = 0;
-    let totalTransferSold = 0;
-    let totalCreditSold = 0;
+    let totalCashSales = 0;
+    let totalNonCashSales = 0;
+    let totalReal = 0;
+    let totalDiff = 0;
+
     for (const r of registers) {
-      const b = breakdownByRegisterId.get(r.id);
+      const b = breakdownById.get(r.id);
       if (b) {
-        totalCashSold += b.cashSold;
-        totalTransferSold += b.transferSold;
-        totalCreditSold += b.creditSold;
+        totalCashSales += b.cashSales;
+        totalNonCashSales += b.nonCashSales;
       }
+      totalReal += Number(r.end_amount ?? 0);
+      totalDiff += Number(r.difference ?? 0);
     }
-    const totalReal = registers.reduce((s, r) => s + (r.end_amount ?? 0), 0);
-    const totalDiff = registers.reduce((s, r) => s + (r.difference ?? 0), 0);
-    return {
-      count,
-      totalCashSold,
-      totalTransferSold,
-      totalCreditSold,
-      totalReal,
-      totalDiff,
-    };
-  }, [registers, breakdownByRegisterId]);
+
+    return { count, totalCashSales, totalNonCashSales, totalReal, totalDiff };
+  }, [registers, breakdownById]);
 
   const selectedRegister = registers.find((r) => r.id === selectedId);
   const selectedBreakdown = selectedRegister
-    ? breakdownByRegisterId.get(selectedRegister.id)
+    ? breakdownById.get(selectedRegister.id)
     : undefined;
+
+  const liveCloseDiff = useMemo(() => {
+    if (!selectedBreakdown || endAmount.trim() === "") return null;
+    return computeCashDifference(
+      parseFloat(endAmount) || 0,
+      selectedBreakdown.expectedCashInDrawer
+    );
+  }, [selectedBreakdown, endAmount]);
 
   const selectedRegisterColombiaDate = selectedRegister
     ? new Intl.DateTimeFormat("en-CA", {
@@ -403,10 +306,20 @@ export default function ArqueosTab() {
       }).format(new Date(selectedRegister.opened_at))
     : undefined;
 
-  const closePreviewDiff =
-    selectedBreakdown && endAmount !== ""
-      ? (parseFloat(endAmount) || 0) - selectedBreakdown.expectedCash
-      : null;
+  const handlePrintSelectedRegister = () => {
+    if (!selectedRegister || !selectedBreakdown) return;
+    const ok = printCashRegisterSummary({
+      register: selectedRegister,
+      breakdown: selectedBreakdown,
+      cashierName: selectedRegister.opened_by
+        ? profileMap[selectedRegister.opened_by]
+        : undefined,
+      restaurantName: restaurantInfo?.restaurant_name,
+    });
+    if (!ok) {
+      toast.error("Permite ventanas emergentes en el navegador para imprimir el resumen.");
+    }
+  };
 
   return (
     <div className="flex h-full relative">
@@ -418,9 +331,7 @@ export default function ArqueosTab() {
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-card">
-          <h1 className="text-sm font-bold tracking-tight uppercase text-foreground">
-            Arqueos
-          </h1>
+          <h1 className="text-sm font-bold tracking-tight uppercase text-foreground">Arqueos</h1>
           <div className="flex items-center gap-2">
             <Button
               size="sm"
@@ -433,7 +344,7 @@ export default function ArqueosTab() {
             </Button>
             <Button
               size="sm"
-              className="bg-amber-500 hover:bg-amber-600 text-white text-xs h-8"
+              className="bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs h-8"
               onClick={handleOpenDialog}
             >
               Abrir la caja
@@ -443,8 +354,8 @@ export default function ArqueosTab() {
 
         {/* Dialog Nuevo Arqueo */}
         <Dialog open={showOpenDialog} onOpenChange={setShowOpenDialog}>
-          <DialogContent className="sm:max-w-[480px] p-0 overflow-hidden">
-            <DialogHeader className="bg-amber-500 px-4 py-2 text-left">
+          <DialogContent className="sm:max-w-[480px] p-0 overflow-hidden rounded-2xl">
+            <DialogHeader className="bg-amber-500 px-4 py-2.5 text-left">
               <DialogTitle className="text-sm font-bold uppercase tracking-wide text-white">
                 Nuevo Arqueo de Caja
               </DialogTitle>
@@ -475,7 +386,7 @@ export default function ArqueosTab() {
               </div>
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
                 <label className="text-xs font-semibold sm:font-normal text-muted-foreground w-full sm:w-28 shrink-0">
-                  Base Inicial *
+                  Base en Efectivo *
                 </label>
                 <Input
                   type="number"
@@ -492,13 +403,13 @@ export default function ArqueosTab() {
                 variant="outline"
                 size="sm"
                 onClick={() => setShowOpenDialog(false)}
-                className="w-full sm:w-auto order-1 sm:order-none"
+                className="w-full sm:w-auto order-1 sm:order-none rounded-xl"
               >
                 Cancelar
               </Button>
               <Button
                 size="sm"
-                className="bg-amber-500 hover:bg-amber-600 text-white w-full sm:w-auto"
+                className="bg-amber-500 hover:bg-amber-600 text-white w-full sm:w-auto rounded-xl"
                 onClick={handleOpenCash}
                 disabled={openCashMutation.isPending}
               >
@@ -512,64 +423,61 @@ export default function ArqueosTab() {
           </DialogContent>
         </Dialog>
 
-        {/* Dialog Cerrar Arqueo (cuadre por Efectivo físico vs Transferencias aparte) */}
+        {/* Dialog Cerrar Arqueo */}
         <Dialog open={showCloseDialog} onOpenChange={setShowCloseDialog}>
           <DialogContent className="sm:max-w-[500px] p-0 overflow-hidden">
             <DialogHeader className="bg-red-500 px-4 py-2 text-left">
               <DialogTitle className="text-sm font-bold uppercase tracking-wide text-white">
-                Cerrar Arqueo de Caja
+                Cerrar Arqueo de Caja (Cuadre de Efectivo)
               </DialogTitle>
               <DialogDescription className="sr-only">
-                Formulario para cerrar el arqueo de caja actual contando solo el efectivo físico
+                Formulario para cerrar el arqueo de caja actual comparando contra el efectivo físico esperado
               </DialogDescription>
             </DialogHeader>
             <div className="p-4 space-y-4">
-              {selectedRegister && selectedBreakdown && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 space-y-1.5 text-xs">
-                  <div className="font-bold text-emerald-900 uppercase tracking-wide text-[11px] flex items-center gap-1.5">
-                    <Banknote className="h-3.5 w-3.5" />
-                    Resumen de Efectivo en Cajón
+              {selectedBreakdown && (
+                <div className="rounded-xl border border-border/70 bg-secondary/35 p-3 space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Base inicial en efectivo:</span>
+                    <span className="font-medium tabular-nums">
+                      {formatMoney(selectedBreakdown.startAmount)}
+                    </span>
                   </div>
-                  <div className="flex justify-between text-emerald-800">
-                    <span>Base inicial</span>
-                    <span>${selectedRegister.start_amount.toLocaleString("es-CO")}</span>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">(+) Ventas en efectivo:</span>
+                    <span className="font-medium text-emerald-700 tabular-nums">
+                      +{formatMoney(selectedBreakdown.cashSales)}
+                    </span>
                   </div>
-                  <div className="flex justify-between text-emerald-800">
-                    <span>+ Ventas en Efectivo</span>
-                    <span>${selectedBreakdown.cashSold.toLocaleString("es-CO")}</span>
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">(-) Egresos en efectivo de caja:</span>
+                    <span className="font-medium text-rose-700 tabular-nums">
+                      -{formatMoney(selectedBreakdown.cashExpenses)}
+                    </span>
                   </div>
-                  <div className="flex justify-between text-emerald-800">
-                    <span>- Egresos en Efectivo</span>
-                    <span>${selectedBreakdown.cashWithdrawn.toLocaleString("es-CO")}</span>
+                  <Separator className="my-1" />
+                  <div className="flex justify-between text-sm font-bold">
+                    <span className="text-foreground">Efectivo esperado en gaveta:</span>
+                    <span className="text-amber-700 tabular-nums">
+                      {formatMoney(selectedBreakdown.expectedCashInDrawer)}
+                    </span>
                   </div>
-                  <Separator className="bg-emerald-200" />
-                  <div className="flex justify-between font-bold text-sm text-emerald-950">
-                    <span>Efectivo esperado en caja</span>
-                    <span>${selectedBreakdown.expectedCash.toLocaleString("es-CO")}</span>
-                  </div>
-                  {(selectedBreakdown.transferSold > 0 || selectedBreakdown.creditSold > 0) && (
-                    <div className="pt-1 text-[11px] text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span>
-                        📱 Transferencias (banco aparte):{" "}
-                        <strong className="text-violet-800">
-                          ${selectedBreakdown.transferSold.toLocaleString("es-CO")}
-                        </strong>
+                  {selectedBreakdown.nonCashSales > 0 && (
+                    <div className="pt-1 text-[11px] text-muted-foreground flex flex-wrap justify-between gap-1 border-t border-border/40">
+                      <span>Aparte (no entra en efectivo físico):</span>
+                      <span className="font-semibold text-violet-700">
+                        Transf. {formatMoney(selectedBreakdown.transferSales)}
+                        {selectedBreakdown.creditSales > 0
+                          ? ` · Créd. ${formatMoney(selectedBreakdown.creditSales)}`
+                          : ""}
                       </span>
-                      {selectedBreakdown.creditSold > 0 && (
-                        <span>
-                          📝 Crédito:{" "}
-                          <strong className="text-amber-800">
-                            ${selectedBreakdown.creditSold.toLocaleString("es-CO")}
-                          </strong>
-                        </span>
-                      )}
                     </div>
                   )}
                 </div>
               )}
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
-                <label className="text-xs font-semibold sm:font-normal text-muted-foreground w-full sm:w-32 shrink-0">
+                <label className="text-xs font-semibold sm:font-normal text-muted-foreground w-full sm:w-28 shrink-0">
                   Hora de cierre *
                 </label>
                 <div className="flex items-center gap-2 flex-1">
@@ -589,44 +497,53 @@ export default function ArqueosTab() {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
-                  <label className="text-xs font-semibold sm:font-normal text-muted-foreground w-full sm:w-32 shrink-0">
-                    Efectivo Contado *
-                  </label>
-                  <Input
-                    type="number"
-                    placeholder="Solo billetes y monedas"
-                    value={endAmount}
-                    onChange={(e) => setEndAmount(e.target.value)}
-                    min={0}
-                    className="h-9 sm:h-8 text-xs border-red-300 focus-visible:ring-red-400 w-full sm:flex-1"
-                  />
-                </div>
-                {closePreviewDiff !== null && (
-                  <div className="flex justify-end text-xs font-semibold">
-                    <span
-                      className={cn(
-                        closePreviewDiff === 0
-                          ? "text-emerald-700"
-                          : closePreviewDiff > 0
-                          ? "text-blue-700"
-                          : "text-red-600"
-                      )}
-                    >
-                      {closePreviewDiff === 0
-                        ? "✅ Caja física cuadrada ($0)"
-                        : closePreviewDiff > 0
-                        ? `Sobrante en efectivo: +$${closePreviewDiff.toLocaleString("es-CO")}`
-                        : `Faltante en efectivo: -$${Math.abs(closePreviewDiff).toLocaleString("es-CO")}`}
-                    </span>
-                  </div>
-                )}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
+                <label className="text-xs font-semibold sm:font-normal text-muted-foreground w-full sm:w-28 shrink-0">
+                  Efectivo Contado *
+                </label>
+                <Input
+                  type="number"
+                  placeholder="Ingresa solo los billetes y monedas contados"
+                  value={endAmount}
+                  onChange={(e) => setEndAmount(e.target.value)}
+                  min={0}
+                  className="h-9 sm:h-8 text-xs border-red-300 focus-visible:ring-red-400 w-full sm:flex-1"
+                />
               </div>
+
+              {liveCloseDiff !== null && (
+                <div
+                  className={cn(
+                    "rounded-lg px-3 py-2 text-xs flex items-center justify-between font-semibold border",
+                    liveCloseDiff === 0
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      : liveCloseDiff > 0
+                      ? "bg-blue-50 border-blue-200 text-blue-800"
+                      : "bg-rose-50 border-rose-200 text-rose-800"
+                  )}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {liveCloseDiff === 0 ? (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                    )}
+                    {liveCloseDiff === 0
+                      ? "Caja cuadrada exactamente"
+                      : liveCloseDiff > 0
+                      ? "Sobrante de efectivo"
+                      : "Faltante de efectivo"}
+                  </span>
+                  <span className="tabular-nums">
+                    {liveCloseDiff > 0 ? "+" : ""}
+                    {formatMoney(liveCloseDiff)}
+                  </span>
+                </div>
+              )}
 
               <div className="rounded-lg border border-violet-200 bg-violet-50/70 p-2.5 flex items-center justify-between gap-2">
                 <span className="text-[11px] text-violet-900 font-medium">
-                  Verifica aparte las transferencias en banco con transferYA
+                  Verifica las transferencias recibidas aparte con transferYA
                 </span>
                 <Button
                   type="button"
@@ -640,7 +557,7 @@ export default function ArqueosTab() {
                 </Button>
               </div>
             </div>
-            <DialogFooter className="px-4 pb-4 flex flex-col sm:flex-row sm:justify-end gap-2 sm:gap-0">
+            <DialogFooter className="px-4 pb-4 flex flex-col sm:flex-row sm:justify-end gap-2">
               <Button
                 variant="outline"
                 size="sm"
@@ -707,46 +624,38 @@ export default function ArqueosTab() {
         </div>
 
         {/* KPIs */}
-        <div className="flex items-center gap-5 overflow-x-auto border-b border-border bg-card px-4 py-2">
-          <div className="text-right shrink-0">
+        <div className="flex flex-wrap items-center gap-6 border-b border-border bg-card px-4 py-2.5">
+          <div>
             <div className="text-[10px] text-muted-foreground">Arqueos</div>
             <div className="text-sm font-bold text-foreground">{kpis.count}</div>
           </div>
-          <div className="text-right shrink-0">
+          <div>
             <div className="text-[10px] text-muted-foreground">Ventas Efectivo</div>
             <div className="text-sm font-bold text-emerald-700">
-              ${kpis.totalCashSold.toLocaleString("es-CO")}
+              {formatMoney(kpis.totalCashSales)}
             </div>
           </div>
-          <div className="text-right shrink-0">
-            <div className="text-[10px] text-muted-foreground">Transferencias</div>
+          <div>
+            <div className="text-[10px] text-muted-foreground">Transf. / Crédito</div>
             <div className="text-sm font-bold text-violet-700">
-              ${kpis.totalTransferSold.toLocaleString("es-CO")}
+              {formatMoney(kpis.totalNonCashSales)}
             </div>
           </div>
-          {kpis.totalCreditSold > 0 && (
-            <div className="text-right shrink-0">
-              <div className="text-[10px] text-muted-foreground">Crédito</div>
-              <div className="text-sm font-bold text-amber-700">
-                ${kpis.totalCreditSold.toLocaleString("es-CO")}
-              </div>
-            </div>
-          )}
-          <div className="text-right shrink-0">
+          <div>
             <div className="text-[10px] text-muted-foreground">Efectivo Contado</div>
             <div className="text-sm font-bold text-foreground">
-              ${kpis.totalReal.toLocaleString("es-CO")}
+              {formatMoney(kpis.totalReal)}
             </div>
           </div>
-          <div className="text-right shrink-0">
-            <div className="text-[10px] text-muted-foreground">Diferencia Efec.</div>
+          <div>
+            <div className="text-[10px] text-muted-foreground">Diferencia Efectivo</div>
             <div
               className={cn(
                 "text-sm font-bold",
                 kpis.totalDiff >= 0 ? "text-green-600" : "text-red-600"
               )}
             >
-              ${kpis.totalDiff.toLocaleString("es-CO")}
+              {formatMoney(kpis.totalDiff)}
             </div>
           </div>
         </div>
@@ -764,14 +673,14 @@ export default function ArqueosTab() {
                   <TableHead className="pl-4">Número</TableHead>
                   <TableHead>Apertura</TableHead>
                   <TableHead>Cierre</TableHead>
-                  <TableHead className="hidden lg:table-cell">Tiempo</TableHead>
+                  <TableHead>Tiempo</TableHead>
                   <TableHead>Cajero</TableHead>
                   <TableHead className="text-right">Base</TableHead>
-                  <TableHead className="text-right text-emerald-700">Efectivo</TableHead>
-                  <TableHead className="text-right text-violet-700">Transf.</TableHead>
-                  <TableHead className="text-right">Egresos Ef.</TableHead>
+                  <TableHead className="text-right">Efectivo</TableHead>
+                  <TableHead className="text-right">Transf./Créd.</TableHead>
+                  <TableHead className="text-right">Egresos</TableHead>
                   <TableHead className="text-right">Esperado Ef.</TableHead>
-                  <TableHead className="text-right">Contado</TableHead>
+                  <TableHead className="text-right">Real Ef.</TableHead>
                   <TableHead className="text-right">Diferencia</TableHead>
                   <TableHead className="text-center pr-4">Estado</TableHead>
                 </TableRow>
@@ -789,10 +698,7 @@ export default function ArqueosTab() {
                 )}
                 {registers.map((r) => {
                   const isOpen = r.status === "open";
-                  const b = breakdownByRegisterId.get(r.id);
-                  const expectedCash = b
-                    ? b.expectedCash
-                    : r.start_amount + r.total_sold - r.total_withdrawn;
+                  const b = breakdownById.get(r.id);
                   return (
                     <TableRow
                       key={r.id}
@@ -801,7 +707,7 @@ export default function ArqueosTab() {
                         "cursor-pointer text-xs border-l-4 transition-colors",
                         isOpen ? "border-l-red-500" : "border-l-green-500",
                         r.id === selectedId
-                          ? "bg-amber-100/80 hover:bg-amber-100/80"
+                          ? "bg-amber-100/80 hover:bg-amber-100"
                           : "hover:bg-muted/40"
                       )}
                     >
@@ -812,39 +718,36 @@ export default function ArqueosTab() {
                       <TableCell className="whitespace-nowrap">
                         {r.closed_at ? format(new Date(r.closed_at), "dd/MM/yy HH:mm") : "—"}
                       </TableCell>
-                      <TableCell className="hidden lg:table-cell">
-                        {formatDuration(r.opened_at, r.closed_at)}
-                      </TableCell>
+                      <TableCell>{formatDuration(r.opened_at, r.closed_at)}</TableCell>
                       <TableCell>{r.opened_by ? profileMap[r.opened_by] ?? "" : ""}</TableCell>
-                      <TableCell className="text-right">
-                        ${r.start_amount.toLocaleString("es-CO")}
+                      <TableCell className="text-right tabular-nums">
+                        {formatMoney(r.start_amount)}
                       </TableCell>
-                      <TableCell className="text-right font-medium text-emerald-700">
-                        ${(b?.cashSold ?? r.total_sold).toLocaleString("es-CO")}
+                      <TableCell className="text-right tabular-nums text-emerald-700 font-medium">
+                        {formatMoney(b?.cashSales ?? r.total_sold)}
                       </TableCell>
-                      <TableCell className="text-right font-medium text-violet-700">
-                        ${(b?.transferSold ?? 0).toLocaleString("es-CO")}
+                      <TableCell className="text-right tabular-nums text-violet-700">
+                        {formatMoney(b?.nonCashSales ?? 0)}
                       </TableCell>
-                      <TableCell className="text-right">
-                        ${(b?.cashWithdrawn ?? r.total_withdrawn).toLocaleString("es-CO")}
+                      <TableCell className="text-right tabular-nums">
+                        {formatMoney(b?.cashExpenses ?? r.total_withdrawn)}
                       </TableCell>
-                      <TableCell className="text-right font-semibold">
-                        ${expectedCash.toLocaleString("es-CO")}
+                      <TableCell className="text-right tabular-nums font-semibold">
+                        {formatMoney(
+                          b?.expectedCashInDrawer ??
+                            r.start_amount + r.total_sold - r.total_withdrawn
+                        )}
                       </TableCell>
-                      <TableCell className="text-right">
-                        {r.end_amount !== null
-                          ? `$${r.end_amount.toLocaleString("es-CO")}`
-                          : "—"}
+                      <TableCell className="text-right tabular-nums">
+                        {r.end_amount !== null ? formatMoney(r.end_amount) : "—"}
                       </TableCell>
                       <TableCell
                         className={cn(
-                          "text-right font-medium",
+                          "text-right font-medium tabular-nums",
                           (r.difference ?? 0) >= 0 ? "text-green-600" : "text-red-600"
                         )}
                       >
-                        {r.difference !== null
-                          ? `$${r.difference.toLocaleString("es-CO")}`
-                          : "—"}
+                        {r.status === "closed" ? formatMoney(r.difference ?? 0) : "—"}
                       </TableCell>
                       <TableCell className="text-center pr-4">
                         <span
@@ -870,7 +773,7 @@ export default function ArqueosTab() {
       {/* Right: Detail panel */}
       <div
         className={cn(
-          "w-full md:w-80 border-l border-border flex-col shrink-0 bg-card absolute md:static inset-0 z-10 md:z-auto h-full overflow-hidden",
+          "w-full md:w-[340px] border-l border-border flex-col shrink-0 bg-card absolute md:static inset-0 z-10 md:z-auto h-full overflow-hidden",
           selectedId ? "flex" : "hidden md:flex"
         )}
       >
@@ -886,38 +789,35 @@ export default function ArqueosTab() {
               Arqueo de Caja
             </h2>
           </div>
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-1">
             {selectedRegister?.status === "open" && (
               <Button
                 size="sm"
                 variant="destructive"
-                className="h-7 text-xs px-2 mr-2"
+                className="h-7 text-xs px-2.5 rounded-lg"
                 onClick={handleOpenCloseDialog}
               >
                 Cerrar Caja
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 text-white hover:bg-amber-600"
-            >
-              <Printer className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 text-white hover:bg-amber-600"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
+            {selectedRegister && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Imprimir resumen de arqueo"
+                onClick={handlePrintSelectedRegister}
+                className="h-7 w-7 text-white hover:bg-white/15"
+              >
+                <Printer className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
         </div>
 
         {selectedRegister && selectedBreakdown ? (
           <ScrollArea className="flex-1">
             <div className="p-4 space-y-4">
-              {/* Acceso rápido a conciliación bancaria */}
+              {/* Conciliar Transferencias */}
               <Button
                 variant="outline"
                 size="sm"
@@ -929,14 +829,14 @@ export default function ArqueosTab() {
               </Button>
 
               {/* Info general */}
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {[
                   {
                     label: "Hora de apertura",
                     value: format(new Date(selectedRegister.opened_at), "dd/MM/yy HH:mm:ss"),
                   },
                   {
-                    label: "Creado Por",
+                    label: "Cajero",
                     value: selectedRegister.opened_by
                       ? profileMap[selectedRegister.opened_by] ?? ""
                       : "",
@@ -963,38 +863,38 @@ export default function ArqueosTab() {
 
               <Separator />
 
-              {/* 1. CAJA FÍSICA (SOLO EFECTIVO) */}
+              {/* Bloque 1: Efectivo físico en gaveta */}
               <div>
-                <div className="bg-emerald-50 border-y border-emerald-200 px-3 py-1.5 -mx-4 mb-3 flex items-center gap-1.5">
+                <div className="bg-emerald-50/90 border-y border-emerald-200/70 px-3 py-1.5 -mx-4 mb-3 flex items-center gap-1.5">
                   <Banknote className="h-3.5 w-3.5 text-emerald-700" />
                   <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-900">
-                    Efectivo Físico (Cajón)
+                    Efectivo en Gaveta (Cuadre Físico)
                   </h3>
                 </div>
                 <div className="space-y-2">
                   <div className="flex justify-between text-xs">
                     <span className="text-muted-foreground">Base Inicial</span>
-                    <span className="font-medium text-foreground">
-                      ${selectedRegister.start_amount.toLocaleString("es-CO")}
+                    <span className="font-medium text-foreground tabular-nums">
+                      {formatMoney(selectedBreakdown.startAmount)}
                     </span>
                   </div>
                   <div className="flex justify-between text-xs">
-                    <span className="text-muted-foreground">+ Ventas en Efectivo</span>
-                    <span className="font-semibold text-emerald-700">
-                      ${selectedBreakdown.cashSold.toLocaleString("es-CO")}
+                    <span className="text-muted-foreground">(+) Ventas en Efectivo</span>
+                    <span className="font-medium text-emerald-700 tabular-nums">
+                      +{formatMoney(selectedBreakdown.cashSales)}
                     </span>
                   </div>
                   <div className="flex justify-between text-xs">
-                    <span className="text-muted-foreground">- Egresos en Efectivo</span>
-                    <span className="font-medium text-foreground">
-                      ${selectedBreakdown.cashWithdrawn.toLocaleString("es-CO")}
+                    <span className="text-muted-foreground">(-) Egresos en Efectivo</span>
+                    <span className="font-medium text-rose-700 tabular-nums">
+                      -{formatMoney(selectedBreakdown.cashExpenses)}
                     </span>
                   </div>
                   <Separator />
                   <div className="flex justify-between text-xs font-bold">
-                    <span className="text-emerald-900">Esperado en Caja</span>
-                    <span className="text-emerald-900">
-                      ${selectedBreakdown.expectedCash.toLocaleString("es-CO")}
+                    <span className="text-foreground">Efectivo Esperado en Caja</span>
+                    <span className="text-amber-700 tabular-nums">
+                      {formatMoney(selectedBreakdown.expectedCashInDrawer)}
                     </span>
                   </div>
                 </div>
@@ -1002,57 +902,54 @@ export default function ArqueosTab() {
 
               <Separator />
 
-              {/* 2. BANCO / OTROS MEDIOS (VERIFICACIÓN APARTE) */}
+              {/* Bloque 2: Medios digitales y crédito (fuera de gaveta) */}
               <div>
-                <div className="bg-violet-50 border-y border-violet-200 px-3 py-1.5 -mx-4 mb-3 flex items-center gap-1.5">
-                  <Smartphone className="h-3.5 w-3.5 text-violet-700" />
+                <div className="bg-violet-50/90 border-y border-violet-200/70 px-3 py-1.5 -mx-4 mb-3 flex items-center gap-1.5">
+                  <CreditCard className="h-3.5 w-3.5 text-violet-700" />
                   <h3 className="text-xs font-bold uppercase tracking-wider text-violet-900">
-                    Transferencias y Otros (Aparte)
+                    Otros Medios (Fuera de Gaveta)
                   </h3>
                 </div>
                 <div className="space-y-2">
                   <div className="flex justify-between text-xs">
-                    <span className="text-muted-foreground">Transferencias (Banco)</span>
-                    <span className="font-semibold text-violet-700">
-                      ${selectedBreakdown.transferSold.toLocaleString("es-CO")}
+                    <span className="text-muted-foreground">Transferencias / Digital</span>
+                    <span className="font-medium text-violet-700 tabular-nums">
+                      {formatMoney(selectedBreakdown.transferSales)}
                     </span>
                   </div>
-                  {Object.entries(selectedBreakdown.transferByMethod).length > 1 &&
-                    Object.entries(selectedBreakdown.transferByMethod).map(
-                      ([methodName, amt]) => (
-                        <div
-                          key={methodName}
-                          className="flex justify-between text-[11px] pl-3 text-muted-foreground"
-                        >
-                          <span className="capitalize">↳ {methodName}</span>
-                          <span>${amt.toLocaleString("es-CO")}</span>
-                        </div>
-                      )
-                    )}
-                  {selectedBreakdown.creditSold > 0 && (
+                  {selectedBreakdown.paymentsByMethod
+                    .filter((m) => m.category === "transferencia")
+                    .map((m) => (
+                      <div key={m.method} className="flex justify-between text-[11px] pl-3">
+                        <span className="text-muted-foreground">
+                          ↳ {m.method} ({m.count})
+                        </span>
+                        <span className="tabular-nums text-foreground">
+                          {formatMoney(m.total)}
+                        </span>
+                      </div>
+                    ))}
+                  <div className="flex justify-between text-xs">
+                    <span className="text-muted-foreground">Crédito / Fiado</span>
+                    <span className="font-medium text-amber-700 tabular-nums">
+                      {formatMoney(selectedBreakdown.creditSales)}
+                    </span>
+                  </div>
+                  {selectedBreakdown.nonCashExpenses > 0 && (
                     <div className="flex justify-between text-xs">
-                      <span className="text-muted-foreground flex items-center gap-1">
-                        <CreditCard className="h-3 w-3 text-amber-600" />
-                        Crédito (Por cobrar)
+                      <span className="text-muted-foreground">
+                        Egresos no-efectivo ligados
                       </span>
-                      <span className="font-semibold text-amber-700">
-                        ${selectedBreakdown.creditSold.toLocaleString("es-CO")}
-                      </span>
-                    </div>
-                  )}
-                  {selectedBreakdown.otherWithdrawn > 0 && (
-                    <div className="flex justify-between text-xs">
-                      <span className="text-muted-foreground">Egresos por Transf.</span>
-                      <span className="font-medium text-foreground">
-                        ${selectedBreakdown.otherWithdrawn.toLocaleString("es-CO")}
+                      <span className="font-medium text-muted-foreground tabular-nums">
+                        {formatMoney(selectedBreakdown.nonCashExpenses)}
                       </span>
                     </div>
                   )}
                   <Separator />
-                  <div className="flex justify-between text-xs font-semibold">
-                    <span className="text-muted-foreground">Total Vendido (Todos)</span>
-                    <span className="text-foreground">
-                      ${selectedBreakdown.totalSalesAllMethods.toLocaleString("es-CO")}
+                  <div className="flex justify-between text-xs font-bold">
+                    <span className="text-foreground">Total Vendido del Turno</span>
+                    <span className="text-foreground tabular-nums">
+                      {formatMoney(selectedBreakdown.totalSales)}
                     </span>
                   </div>
                 </div>
@@ -1060,36 +957,57 @@ export default function ArqueosTab() {
 
               <Separator />
 
-              {/* 3. CONTEO DEL CAJERO (SEGÚN USUARIO) Y DIFERENCIA */}
+              {/* Bloque 3: Conteo Físico y Diferencia */}
               <div>
                 <div className="bg-muted/60 px-3 py-1.5 -mx-4 mb-3">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-foreground">
-                    Conteo Físico (Según Cajero)
+                    Según Usuario (Conteo Físico)
                   </h3>
                 </div>
                 <div className="space-y-2">
                   <div className="flex justify-between text-xs">
                     <span className="text-muted-foreground">Efectivo Contado</span>
-                    <span className="font-semibold text-foreground">
+                    <span className="font-semibold text-foreground tabular-nums">
                       {selectedRegister.end_amount !== null
-                        ? `$${selectedRegister.end_amount.toLocaleString("es-CO")}`
+                        ? formatMoney(selectedRegister.end_amount)
                         : "Pendiente cierre"}
                     </span>
                   </div>
-                  <Separator />
-                  <div className="flex justify-between text-xs font-bold">
-                    <span className="text-foreground">Diferencia Efectivo</span>
-                    <span
-                      className={cn(
-                        (selectedRegister.difference ?? 0) >= 0
-                          ? "text-green-600"
-                          : "text-red-600"
-                      )}
-                    >
-                      {selectedRegister.difference !== null
-                        ? `$${selectedRegister.difference.toLocaleString("es-CO")}`
-                        : "—"}
-                    </span>
+                  <div className="flex justify-between items-center text-xs font-bold pt-1">
+                    <span className="text-foreground">Diferencia de Efectivo</span>
+                    {selectedRegister.status === "closed" ? (
+                      <div className="flex items-center gap-1.5">
+                        <Badge
+                          variant="secondary"
+                          className={cn(
+                            "text-[10px] px-1.5 py-0 border-0",
+                            (selectedRegister.difference ?? 0) === 0
+                              ? "bg-emerald-100 text-emerald-800"
+                              : (selectedRegister.difference ?? 0) > 0
+                              ? "bg-blue-100 text-blue-800"
+                              : "bg-rose-100 text-rose-800"
+                          )}
+                        >
+                          {(selectedRegister.difference ?? 0) === 0
+                            ? "Cuadrado"
+                            : (selectedRegister.difference ?? 0) > 0
+                            ? "Sobrante"
+                            : "Faltante"}
+                        </Badge>
+                        <span
+                          className={cn(
+                            "tabular-nums",
+                            (selectedRegister.difference ?? 0) >= 0
+                              ? "text-green-600"
+                              : "text-red-600"
+                          )}
+                        >
+                          {formatMoney(selectedRegister.difference ?? 0)}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground font-normal">—</span>
+                    )}
                   </div>
                 </div>
               </div>

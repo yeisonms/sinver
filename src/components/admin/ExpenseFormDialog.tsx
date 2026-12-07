@@ -101,6 +101,7 @@ export function ExpenseFormDialog({ open, onOpenChange, onSuccess }: ExpenseForm
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ["expenses"] });
             queryClient.invalidateQueries({ queryKey: ["cash-registers"] });
+            queryClient.invalidateQueries({ queryKey: ["cash-register-expenses"] });
             toast.success("Gasto registrado exitosamente");
             resetForm();
             onSuccess?.();

@@ -2,7 +2,10 @@ import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { format, startOfDay, endOfDay, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from "date-fns";
-import { CalendarIcon, Loader2, Pencil, FileText, Printer, Trash2, Filter, ArrowLeft } from "lucide-react";
+import { CalendarIcon, Loader2, Printer, Filter, ArrowLeft } from "lucide-react";
+import { printSaleSummary } from "@/lib/printableSummary";
+import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -60,6 +63,7 @@ const typeLabels: Record<string, string> = { mesa: "Mesas", domicilio: "Domicili
 
 export default function SalesTab() {
   const isMobile = useIsMobile();
+  const { info: restaurantInfo } = useRestaurantInfo();
   const now = new Date();
   const [hourFilter, setHourFilter] = useState("hora_cierre");
   const [turnoFilter, setTurnoFilter] = useState("all");
@@ -274,6 +278,27 @@ export default function SalesTab() {
 
   const handleSelectOrder = (orderId: string) => {
     setSelectedOrderId(orderId === selectedOrderId ? null : orderId);
+  };
+
+  const handlePrintSelectedOrder = () => {
+    if (!selectedOrder) return;
+    const staffId = selectedOrder.delivery_person_id || selectedOrder.waiter_id;
+    const orderPays = paymentsByOrderId.get(selectedOrder.id);
+    const splits =
+      orderPays && orderPays.length > 1
+        ? resolveOrderPaymentSplits(selectedOrder, orderPays, true)
+        : undefined;
+    const ok = printSaleSummary({
+      order: selectedOrder,
+      items: orderItems,
+      tableName: selectedOrder.table_id ? tableMap[selectedOrder.table_id] : undefined,
+      staffName: staffId ? profileMap[staffId] : undefined,
+      restaurantName: restaurantInfo?.restaurant_name,
+      paymentSplits: splits,
+    });
+    if (!ok) {
+      toast.error("Permite ventanas emergentes en el navegador para imprimir el comprobante.");
+    }
   };
 
   /* ---- Filters UI (shared between mobile collapsible and desktop inline) ---- */
@@ -606,12 +631,21 @@ export default function SalesTab() {
       {/* Desktop detail panel */}
       <div className="hidden md:flex w-72 border-l border-border flex-col shrink-0 bg-card">
         <div className="flex items-center justify-between px-4 py-2 bg-amber-500">
-          <h2 className="text-sm font-bold uppercase tracking-wide text-white">Venta</h2>
+          <h2 className="text-sm font-bold uppercase tracking-wide text-white">
+            {selectedOrder ? `Venta #${selectedOrder.order_number}` : "Venta"}
+          </h2>
           <div className="flex items-center gap-0.5">
-            <Button variant="ghost" size="icon" className="h-7 w-7 text-white hover:bg-amber-600"><FileText className="h-3.5 w-3.5" /></Button>
-            <Button variant="ghost" size="icon" className="h-7 w-7 text-white hover:bg-amber-600"><Pencil className="h-3.5 w-3.5" /></Button>
-            <Button variant="ghost" size="icon" className="h-7 w-7 text-white hover:bg-amber-600"><Printer className="h-3.5 w-3.5" /></Button>
-            <Button variant="ghost" size="icon" className="h-7 w-7 text-white hover:bg-amber-600"><Trash2 className="h-3.5 w-3.5" /></Button>
+            {selectedOrder && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Imprimir comprobante de venta"
+                onClick={handlePrintSelectedOrder}
+                className="h-7 w-7 text-white hover:bg-amber-600"
+              >
+                <Printer className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
         </div>
         {detailContent}
@@ -633,7 +667,15 @@ export default function SalesTab() {
               </Button>
               <h2 className="text-sm font-bold uppercase tracking-wide text-white">Venta #{selectedOrder?.order_number}</h2>
               <div className="flex items-center gap-0.5">
-                <Button variant="ghost" size="icon" className="h-7 w-7 text-white hover:bg-amber-600"><Printer className="h-3.5 w-3.5" /></Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="Imprimir comprobante de venta"
+                  onClick={handlePrintSelectedOrder}
+                  className="h-7 w-7 text-white hover:bg-amber-600"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                </Button>
               </div>
             </div>
             {detailContent}
