@@ -3,12 +3,12 @@ import { Check, ChevronsUpDown, Plus, UserX, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useSearchCustomers } from "@/hooks/useCustomers";
+import { useCustomers, useSearchCustomers } from "@/hooks/useCustomers";
 import { CustomerFormDialog } from "@/components/admin/CustomerFormDialog";
 import { cn } from "@/lib/utils";
 import type { Customer } from "@/types/database";
 
-interface CustomerSelection {
+export interface CustomerSelection {
   customer: Customer | null;
   displayName: string;
 }
@@ -16,9 +16,17 @@ interface CustomerSelection {
 interface Props {
   value: CustomerSelection;
   onChange: (value: CustomerSelection) => void;
+  /** Si es false, solo permite elegir un cliente registrado o crear uno nuevo (obligatorio en Créditos). */
+  allowUnregistered?: boolean;
+  placeholder?: string;
 }
 
-export function CustomerCombobox({ value, onChange }: Props) {
+export function CustomerCombobox({
+  value,
+  onChange,
+  allowUnregistered = true,
+  placeholder = "Seleccionar cliente...",
+}: Props) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -26,7 +34,10 @@ export function CustomerCombobox({ value, onChange }: Props) {
   const [initialNewName, setInitialNewName] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const { data: results = [] } = useSearchCustomers(search);
+  const { data: searchResults = [] } = useSearchCustomers(search);
+  const { data: allCustomers = [] } = useCustomers();
+  const results =
+    search.trim().length >= 1 ? searchResults : allCustomers.slice(0, 15);
 
   useEffect(() => {
     if (open) {
@@ -72,7 +83,7 @@ export function CustomerCombobox({ value, onChange }: Props) {
               className="flex-1 justify-between font-normal min-w-0"
             >
               <span className="truncate">
-                {value.displayName || "Seleccionar cliente..."}
+                {value.displayName || placeholder}
               </span>
               <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
             </Button>
@@ -121,18 +132,20 @@ export function CustomerCombobox({ value, onChange }: Props) {
                 </button>
               ))}
 
-              {search.length >= 1 && (
+              {(search.length >= 1 || !allowUnregistered) && (
                 <div className="border-t border-border mt-1 pt-1 space-y-0.5">
-                  <button
-                    type="button"
-                    onClick={handleUseWithoutSaving}
-                    className="w-full flex items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-accent text-left text-muted-foreground"
-                  >
-                    <UserX className="h-4 w-4 shrink-0" />
-                    <span>
-                      Usar "<span className="font-medium text-foreground">{search}</span>" sin registrar
-                    </span>
-                  </button>
+                  {allowUnregistered && search.length >= 1 && (
+                    <button
+                      type="button"
+                      onClick={handleUseWithoutSaving}
+                      className="w-full flex items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-accent text-left text-muted-foreground"
+                    >
+                      <UserX className="h-4 w-4 shrink-0" />
+                      <span>
+                        Usar "<span className="font-medium text-foreground">{search}</span>" sin registrar
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleOpenNewDialog}
@@ -140,7 +153,9 @@ export function CustomerCombobox({ value, onChange }: Props) {
                   >
                     <Plus className="h-4 w-4 shrink-0" />
                     <span>
-                      Nuevo Cliente: "<span>{search}</span>"
+                      {search.trim()
+                        ? `Nuevo Cliente: "${search.trim()}"`
+                        : "Crear nuevo cliente..."}
                     </span>
                   </button>
                 </div>

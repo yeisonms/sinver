@@ -2,7 +2,8 @@ import { useState, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Loader2, Receipt, Printer, ArrowRightLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { CheckoutDialog } from "@/components/restaurant/CheckoutDialog";
+import { CheckoutDialog, type CheckoutConfirmData } from "@/components/restaurant/CheckoutDialog";
+import { recordOrderCreditCharge } from "@/lib/creditUtils";
 import { MoveTableDialog } from "@/components/restaurant/MoveTableDialog";
 import TableControlReceipt from "@/components/restaurant/TableControlReceipt";
 import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
@@ -263,7 +264,7 @@ export default function TableTakeOrderPage() {
     }
   };
 
-  const handleCheckout = async (data: { tipAmount: number; paymentMethod: string; grandTotal: number }) => {
+  const handleCheckout = async (data: CheckoutConfirmData) => {
     // Determine which order we're checking out
     const targetOrder = checkoutOrderOverride || order;
     if (!targetOrder) return;
@@ -280,10 +281,10 @@ export default function TableTakeOrderPage() {
       const openRegisterId = openRegisters?.[0]?.id ?? null;
 
       const paymentRows = (
-        (data as any).splits && (data as any).splits.length > 0
-          ? (data as any).splits
+        data.splits && data.splits.length > 0
+          ? data.splits
           : [{ method: data.paymentMethod, amount: data.grandTotal }]
-      ).map((s: { method: string; amount: number }) => ({
+      ).map((s) => ({
         order_id: targetOrder.id,
         cash_register_id: openRegisterId,
         amount: s.amount,
@@ -311,9 +312,34 @@ export default function TableTakeOrderPage() {
           tip_amount: data.tipAmount,
           closed_at: new Date().toISOString(),
           payment_method: data.paymentMethod,
+          ...(data.creditCustomer
+            ? {
+                customer_id: data.creditCustomer.id,
+                client_name: data.creditCustomer.name,
+              }
+            : {}),
         })
         .eq("id", targetOrder.id);
       if (orderErr) throw orderErr;
+
+      if (data.creditAmount > 0 && data.creditCustomer) {
+        const creditRes = await recordOrderCreditCharge({
+          customer: data.creditCustomer,
+          orderId: targetOrder.id,
+          orderNumber: targetOrder.order_number,
+          cashRegisterId: openRegisterId,
+          creditAmount: data.creditAmount,
+          notes: data.creditNotes,
+          createdBy: user?.id ?? null,
+        });
+        if (!creditRes.ok) {
+          toast.warning(
+            creditRes.missingTable
+              ? "Pago registrado, pero falta ejecutar setup-credit-module.sql en Supabase para registrar el crédito."
+              : `Pago registrado, pero no se pudo registrar en cartera: ${creditRes.error}`
+          );
+        }
+      }
 
       if (targetOrder.table_id) {
         const { count: remainingCount } = await supabase
@@ -328,11 +354,17 @@ export default function TableTakeOrderPage() {
         }
       }
 
-      toast.success("Pago registrado exitosamente");
+      toast.success(
+        data.creditAmount > 0 && data.creditCustomer
+          ? `Pedido cargado a crédito de ${data.creditCustomer.name}`
+          : "Pago registrado exitosamente"
+      );
       qc.invalidateQueries({ queryKey: ["temp_orders"] });
       qc.invalidateQueries({ queryKey: ["orders"] });
       qc.invalidateQueries({ queryKey: ["sales-orders"] });
       qc.invalidateQueries({ queryKey: ["tables"] });
+      qc.invalidateQueries({ queryKey: ["credit-transactions"] });
+      qc.invalidateQueries({ queryKey: ["credit-balance"] });
 
       setCheckoutOpen(false);
 
@@ -438,6 +470,7 @@ export default function TableTakeOrderPage() {
               consumedTotal={checkoutOrderOverride.total_amount || 0}
               closing={closing}
               tipRate={tipRate}
+              initialCustomerId={checkoutOrderOverride.customer_id}
               onConfirm={handleCheckout}
             />
           ) : (
@@ -449,6 +482,7 @@ export default function TableTakeOrderPage() {
               consumedTotal={consumedTotal}
               closing={closing}
               tipRate={tipRate}
+              initialCustomerId={order?.customer_id}
               onConfirm={handleCheckout}
             />
           )}

@@ -184,12 +184,26 @@ export function printCashRegisterSummary(params: {
     <div class="section">Efectivo en Gaveta</div>
     <div class="row"><span>Base Inicial:</span><span>${escapeHtml(money(breakdown.startAmount))}</span></div>
     <div class="row"><span>(+) Ventas Efectivo:</span><span>${escapeHtml(money(breakdown.cashSales))}</span></div>
+    ${
+      breakdown.creditPaymentCash > 0
+        ? `<div class="row"><span>(+) Abonos Crédito Ef.:</span><span>${escapeHtml(
+            money(breakdown.creditPaymentCash)
+          )}</span></div>`
+        : ""
+    }
     <div class="row"><span>(-) Egresos Efectivo:</span><span>-${escapeHtml(money(breakdown.cashExpenses))}</span></div>
     <div class="row bold"><span>Esperado en Gaveta:</span><span>${escapeHtml(money(breakdown.expectedCashInDrawer))}</span></div>
     <div class="sep"></div>
     <div class="section">Otros Medios (Fuera de Gaveta)</div>
-    <div class="row"><span>Transferencias:</span><span>${escapeHtml(money(breakdown.transferSales))}</span></div>
+    <div class="row"><span>Transferencias:</span><span>${escapeHtml(money(breakdown.totalTransfersReceived))}</span></div>
     ${transferDetails}
+    ${
+      breakdown.creditPaymentTransfer > 0
+        ? `<div class="row-sm"><span>Incluye abonos crédito</span><span>${escapeHtml(
+            money(breakdown.creditPaymentTransfer)
+          )}</span></div>`
+        : ""
+    }
     <div class="row"><span>Crédito / Fiado:</span><span>${escapeHtml(money(breakdown.creditSales))}</span></div>
     ${
       breakdown.nonCashExpenses > 0

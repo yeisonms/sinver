@@ -25,6 +25,7 @@ import PaymentMethodsPage from "@/pages/admin/PaymentMethodsPage";
 import RolePermissionsPage from "@/pages/admin/RolePermissionsPage";
 import ExpensesPage from "@/pages/admin/ExpensesPage";
 import CustomersPage from "@/pages/admin/CustomersPage";
+import CreditsPage from "@/pages/admin/CreditsPage";
 import AuthPage from "@/pages/AuthPage";
 import NotFound from "./pages/NotFound";
 import { CartProvider } from "@/contexts/CartContext";
@@ -85,6 +86,7 @@ const App = () => (
                   <Route path="tables" element={<TablesPage />} />
                   <Route path="sales" element={<SalesPage />} />
                   <Route path="customers" element={<CustomersPage />} />
+                  <Route path="credits" element={<CreditsPage />} />
                   <Route path="gastos" element={<ExpensesPage />} />
                   <Route path="online-store" element={<OnlineStoreSettingsPage />} />
                   <Route path="team" element={<TeamPage />} />

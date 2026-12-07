@@ -15,6 +15,7 @@ export interface CashRegisterRecord {
 
 export interface RegisterPaymentInput {
   id: string;
+  order_id?: string | null;
   cash_register_id: string | null;
   amount: number;
   method: string | null;
@@ -36,15 +37,28 @@ export interface MethodBreakdownItem {
 
 export interface CashRegisterBreakdown {
   startAmount: number;
+  /** Ventas del turno cobradas en efectivo */
   cashSales: number;
+  /** Abonos de crédito cobrados en efectivo (entran a la gaveta física) */
+  creditPaymentCash: number;
+  /** Ventas del turno cobradas por transferencia/digital */
   transferSales: number;
+  /** Abonos de crédito cobrados por transferencia/digital (entran al banco) */
+  creditPaymentTransfer: number;
+  /** Total de transferencias recibidas en el turno (ventas + abonos de crédito) */
+  totalTransfersReceived: number;
+  /** Total de abonos de crédito recibidos en el turno (efectivo + transferencia) */
+  totalCreditPayments: number;
+  /** Ventas del turno a crédito / fiado */
   creditSales: number;
+  /** Total de medios fuera de gaveta (transferencias recibidas + crédito) */
   nonCashSales: number;
+  /** Total vendido del turno (solo ventas reales, sin duplicar abonos de deudas anteriores) */
   totalSales: number;
   cashExpenses: number;
   nonCashExpenses: number;
   totalExpenses: number;
-  /** Efectivo físico que debe haber en la gaveta: Base + Ventas Efectivo - Egresos Efectivo */
+  /** Efectivo físico esperado en la gaveta: Base + Ventas Efectivo + Abonos Efectivo - Egresos Efectivo */
   expectedCashInDrawer: number;
   /** Desglose por cada método de pago recibido en el turno */
   paymentsByMethod: MethodBreakdownItem[];
@@ -62,7 +76,9 @@ export function computeCashRegisterBreakdown(
   const regExpenses = expenses.filter((e) => e.cash_register_id === register.id);
 
   let cashSales = 0;
+  let creditPaymentCash = 0;
   let transferSales = 0;
+  let creditPaymentTransfer = 0;
   let creditSales = 0;
   const methodMap = new Map<string, MethodBreakdownItem>();
 
@@ -71,10 +87,17 @@ export function computeCashRegisterBreakdown(
       const amount = Number(p.amount || 0);
       const rawMethod = (p.method || "Efectivo").trim() || "Efectivo";
       const category = classifyPaymentMethod(rawMethod);
+      // Un pago con order_id explícitamente null corresponde a un Abono de Crédito
+      const isCreditCollection = p.order_id === null;
 
-      if (category === "efectivo") cashSales += amount;
-      else if (category === "credito") creditSales += amount;
-      else transferSales += amount;
+      if (isCreditCollection) {
+        if (category === "efectivo") creditPaymentCash += amount;
+        else if (category === "transferencia") creditPaymentTransfer += amount;
+      } else {
+        if (category === "efectivo") cashSales += amount;
+        else if (category === "credito") creditSales += amount;
+        else transferSales += amount;
+      }
 
       const key = rawMethod.toLowerCase();
       const existing = methodMap.get(key);
@@ -95,10 +118,12 @@ export function computeCashRegisterBreakdown(
     cashSales = Number(register.total_sold || 0);
   }
 
-  const nonCashSales = transferSales + creditSales;
+  const totalTransfersReceived = transferSales + creditPaymentTransfer;
+  const totalCreditPayments = creditPaymentCash + creditPaymentTransfer;
+  const nonCashSales = totalTransfersReceived + creditSales;
   const totalSales =
     regPayments.length > 0
-      ? cashSales + nonCashSales
+      ? cashSales + transferSales + creditSales
       : Number(register.total_sold || 0);
 
   let cashExpenses = 0;
@@ -123,7 +148,7 @@ export function computeCashRegisterBreakdown(
       ? cashExpenses + nonCashExpenses
       : Number(register.total_withdrawn || 0);
 
-  const expectedCashInDrawer = startAmount + cashSales - cashExpenses;
+  const expectedCashInDrawer = startAmount + cashSales + creditPaymentCash - cashExpenses;
 
   const paymentsByMethod = Array.from(methodMap.values()).sort(
     (a, b) => b.total - a.total
@@ -132,7 +157,11 @@ export function computeCashRegisterBreakdown(
   return {
     startAmount,
     cashSales,
+    creditPaymentCash,
     transferSales,
+    creditPaymentTransfer,
+    totalTransfersReceived,
+    totalCreditPayments,
     creditSales,
     nonCashSales,
     totalSales,

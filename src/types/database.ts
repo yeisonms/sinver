@@ -184,3 +184,21 @@ export interface Expense {
   expense_categories?: ExpenseCategory;
   cash_registers?: CashRegister;
 }
+
+export type CreditTransactionType = "charge" | "payment";
+
+export interface CreditTransaction {
+  id: string;
+  customer_id: string;
+  order_id: string | null;
+  cash_register_id: string | null;
+  payment_id: string | null;
+  type: CreditTransactionType;
+  amount: number;
+  payment_method: string | null;
+  notes: string | null;
+  transaction_date: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at?: string;
+}

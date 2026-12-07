@@ -91,6 +91,32 @@ describe("cash register breakdown (Efectivo vs Transferencias/Crédito)", () => 
     ]);
   });
 
+  it("includes cash and transfer credit abonos in drawer and bank totals without inflating shift sales", () => {
+    const register = {
+      id: "reg-abono",
+      start_amount: 100000,
+      total_sold: 130000,
+      total_withdrawn: 0,
+    };
+
+    const payments = [
+      { id: "p1", order_id: "ord-1", cash_register_id: "reg-abono", amount: 50000, method: "Efectivo" },
+      { id: "p2", order_id: "ord-2", cash_register_id: "reg-abono", amount: 30000, method: "Transferencia" },
+      // Abonos de crédito de clientes (order_id = null)
+      { id: "p3", order_id: null, cash_register_id: "reg-abono", amount: 20000, method: "Efectivo" },
+      { id: "p4", order_id: null, cash_register_id: "reg-abono", amount: 30000, method: "Transferencia" },
+    ];
+
+    const b = computeCashRegisterBreakdown(register, payments, []);
+    expect(b.cashSales).toBe(50000);
+    expect(b.creditPaymentCash).toBe(20000);
+    expect(b.transferSales).toBe(30000);
+    expect(b.creditPaymentTransfer).toBe(30000);
+    expect(b.totalTransfersReceived).toBe(60000);
+    expect(b.totalSales).toBe(80000); // Solo ventas reales del turno
+    expect(b.expectedCashInDrawer).toBe(170000); // 100k base + 50k ventas + 20k abono efec.
+  });
+
   it("falls back cleanly to register totals when legacy register has no payment rows", () => {
     const register = {
       id: "reg-legacy",

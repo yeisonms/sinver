@@ -33,7 +33,8 @@ import { useOrderItems } from "@/hooks/useOrderItems";
 import { NewDeliverySheet } from "@/components/restaurant/NewDeliverySheet";
 import { WebOrderInboxCard } from "@/components/restaurant/WebOrderInboxCard";
 import { OrderDetailPanel } from "@/components/restaurant/OrderDetailPanel";
-import { CheckoutDialog } from "@/components/restaurant/CheckoutDialog";
+import { CheckoutDialog, type CheckoutConfirmData } from "@/components/restaurant/CheckoutDialog";
+import { recordOrderCreditCharge } from "@/lib/creditUtils";
 import { DeliveryControlPanel } from "@/components/restaurant/DeliveryControlPanel";
 import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
 import { useAuth } from "@/contexts/AuthContext";
@@ -221,12 +222,7 @@ export default function DeliveryPage() {
     }
   };
 
-  const handleCheckout = async (data: {
-    tipAmount: number;
-    paymentMethod: string;
-    grandTotal: number;
-    splits?: { method: string; amount: number }[];
-  }) => {
+  const handleCheckout = async (data: CheckoutConfirmData) => {
     if (!checkoutOrder) return;
     setClosing(true);
     try {
@@ -275,6 +271,15 @@ export default function DeliveryPage() {
           payment_method: data.paymentMethod,
           delivery_person_id: effectiveDriverId,
           ...(effectiveDriverId ? { waiter_id: effectiveDriverId } : {}),
+          ...(data.creditCustomer
+            ? {
+                customer_id: data.creditCustomer.id,
+                client_name: data.creditCustomer.name,
+                ...(data.creditCustomer.phone && !checkoutOrder.delivery_phone
+                  ? { delivery_phone: data.creditCustomer.phone }
+                  : {}),
+              }
+            : {}),
         })
         .eq("id", checkoutOrder.id);
 
@@ -293,6 +298,12 @@ export default function DeliveryPage() {
             closed_at: closedAtIso,
             payment_method: data.paymentMethod,
             ...(effectiveDriverId ? { waiter_id: effectiveDriverId } : {}),
+            ...(data.creditCustomer
+              ? {
+                  customer_id: data.creditCustomer.id,
+                  client_name: data.creditCustomer.name,
+                }
+              : {}),
           })
           .eq("id", checkoutOrder.id);
         orderErr = retry.error;
@@ -300,11 +311,34 @@ export default function DeliveryPage() {
 
       if (orderErr) throw orderErr;
 
+      if (data.creditAmount > 0 && data.creditCustomer) {
+        const creditRes = await recordOrderCreditCharge({
+          customer: data.creditCustomer,
+          orderId: checkoutOrder.id,
+          orderNumber: checkoutOrder.order_number,
+          cashRegisterId: openRegisterId,
+          creditAmount: data.creditAmount,
+          notes: data.creditNotes,
+          createdBy: user?.id ?? null,
+        });
+        if (!creditRes.ok) {
+          toast.warning(
+            creditRes.missingTable
+              ? "Domicilio cerrado, pero falta ejecutar setup-credit-module.sql en Supabase para registrar el crédito."
+              : `Domicilio cerrado, pero no se pudo registrar en cartera: ${creditRes.error}`
+          );
+        }
+      }
+
       qc.invalidateQueries({ queryKey: ["orders"] });
       qc.invalidateQueries({ queryKey: ["delivered-orders-today"] });
       qc.invalidateQueries({ queryKey: ["sales-orders"] });
+      qc.invalidateQueries({ queryKey: ["credit-transactions"] });
+      qc.invalidateQueries({ queryKey: ["credit-balance"] });
       toast.success(
-        `Domicilio #${checkoutOrder.order_number} entregado (${data.paymentMethod})`
+        data.creditAmount > 0 && data.creditCustomer
+          ? `Domicilio #${checkoutOrder.order_number} cargado a crédito de ${data.creditCustomer.name}`
+          : `Domicilio #${checkoutOrder.order_number} entregado (${data.paymentMethod})`
       );
       setCheckoutOrder(null);
       setSelectedOrderId(null);
@@ -324,6 +358,7 @@ export default function DeliveryPage() {
       consumedTotal={consumedTotal + (checkoutOrder?.delivery_fee ?? 0)}
       closing={closing}
       tipRate={tipRate}
+      initialCustomerId={checkoutOrder?.customer_id}
       onConfirm={handleCheckout}
     />
   );

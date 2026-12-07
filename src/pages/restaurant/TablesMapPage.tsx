@@ -28,7 +28,8 @@ import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
-import { CheckoutDialog } from "@/components/restaurant/CheckoutDialog";
+import { CheckoutDialog, type CheckoutConfirmData } from "@/components/restaurant/CheckoutDialog";
+import { recordOrderCreditCharge } from "@/lib/creditUtils";
 import { MoveTableDialog } from "@/components/restaurant/MoveTableDialog";
 import type { Table } from "@/types/database";
 import type { CartItem } from "@/components/restaurant/NewOrderSheet";
@@ -190,7 +191,7 @@ export default function TablesMapPage() {
     }
   };
 
-  const handleCheckout = async (data: { tipAmount: number; paymentMethod: string; grandTotal: number }) => {
+  const handleCheckout = async (data: CheckoutConfirmData) => {
     const targetOrderId = checkoutOrderOverride?.id || checkoutOrderId;
     if (!targetOrderId || !checkoutTable) return;
     setClosing(true);
@@ -212,10 +213,10 @@ export default function TablesMapPage() {
       const openRegisterId = openRegisters?.[0]?.id ?? null;
 
       const paymentRows = (
-        (data as any).splits && (data as any).splits.length > 0
-          ? (data as any).splits
+        data.splits && data.splits.length > 0
+          ? data.splits
           : [{ method: data.paymentMethod, amount: data.grandTotal }]
-      ).map((s: { method: string; amount: number }) => ({
+      ).map((s) => ({
         order_id: targetOrderId,
         cash_register_id: openRegisterId,
         amount: s.amount,
@@ -233,9 +234,34 @@ export default function TablesMapPage() {
           tip_amount: data.tipAmount,
           closed_at: new Date().toISOString(),
           payment_method: data.paymentMethod,
+          ...(data.creditCustomer
+            ? {
+                customer_id: data.creditCustomer.id,
+                client_name: data.creditCustomer.name,
+              }
+            : {}),
         })
         .eq("id", targetOrderId);
       if (orderErr) throw orderErr;
+
+      if (data.creditAmount > 0 && data.creditCustomer) {
+        const creditRes = await recordOrderCreditCharge({
+          customer: data.creditCustomer,
+          orderId: targetOrderId,
+          orderNumber: checkoutOrderOverride?.order_number ?? checkoutOrderNumber,
+          cashRegisterId: openRegisterId,
+          creditAmount: data.creditAmount,
+          notes: data.creditNotes,
+          createdBy: user?.id ?? null,
+        });
+        if (!creditRes.ok) {
+          toast.warning(
+            creditRes.missingTable
+              ? "Mesa cerrada, pero falta ejecutar setup-credit-module.sql en Supabase para registrar el crédito."
+              : `Mesa cerrada, pero no se pudo registrar en cartera: ${creditRes.error}`
+          );
+        }
+      }
 
       if (checkoutTable.id) {
         const { count: remainingCount } = await supabase
@@ -257,7 +283,13 @@ export default function TablesMapPage() {
       qc.invalidateQueries({ queryKey: ["active-orders"] });
       qc.invalidateQueries({ queryKey: ["tables"] });
       qc.invalidateQueries({ queryKey: ["sales-orders"] });
-      toast.success("Mesa cerrada y cobro registrado");
+      qc.invalidateQueries({ queryKey: ["credit-transactions"] });
+      qc.invalidateQueries({ queryKey: ["credit-balance"] });
+      toast.success(
+        data.creditAmount > 0 && data.creditCustomer
+          ? `Mesa cerrada y cargada a crédito de ${data.creditCustomer.name}`
+          : "Mesa cerrada y cobro registrado"
+      );
       setCheckoutOpen(false);
 
       if (targetOrderId === activeOrderId) {
@@ -677,6 +709,7 @@ export default function TablesMapPage() {
           consumedTotal={checkoutConsumedTotal}
           closing={closing}
           tipRate={tipRate}
+          initialCustomerId={checkoutOrderOverride?.customer_id ?? selectedOrder?.customer_id}
           onConfirm={handleCheckout}
         />
       )}

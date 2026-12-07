@@ -8,8 +8,10 @@ import { useOrderItems } from "@/hooks/useOrderItems";
 import { NewOrderSheet } from "@/components/restaurant/NewOrderSheet";
 import { WebOrderInboxCard } from "@/components/restaurant/WebOrderInboxCard";
 import { OrderDetailPanel } from "@/components/restaurant/OrderDetailPanel";
-import { CheckoutDialog } from "@/components/restaurant/CheckoutDialog";
+import { CheckoutDialog, type CheckoutConfirmData } from "@/components/restaurant/CheckoutDialog";
 import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
+import { useAuth } from "@/contexts/AuthContext";
+import { recordOrderCreditCharge } from "@/lib/creditUtils";
 import type { Order } from "@/types/database";
 import { format } from "date-fns";
 import { supabase } from "@/integrations/supabase/client";
@@ -30,6 +32,7 @@ const statusFilters = [
 ];
 
 export default function CounterPage() {
+  const { user } = useAuth();
   const { info: restaurantInfo } = useRestaurantInfo();
   const tipRate = restaurantInfo?.default_tip_percentage ?? 0;
 
@@ -69,12 +72,7 @@ export default function CounterPage() {
   const checkoutActiveItems = checkoutItems.filter((i) => i.status !== "cancelado");
   const consumedTotal = checkoutActiveItems.reduce((s, i) => s + i.quantity * i.unit_price, 0);
 
-  const handleCheckout = async (data: {
-    tipAmount: number;
-    paymentMethod: string;
-    grandTotal: number;
-    splits?: { method: string; amount: number }[];
-  }) => {
+  const handleCheckout = async (data: CheckoutConfirmData) => {
     if (!checkoutOrder) return;
     setClosing(true);
     try {
@@ -108,13 +106,44 @@ export default function CounterPage() {
           tip_amount: data.tipAmount,
           closed_at: new Date().toISOString(),
           payment_method: data.paymentMethod,
+          ...(data.creditCustomer
+            ? {
+                customer_id: data.creditCustomer.id,
+                client_name: data.creditCustomer.name,
+              }
+            : {}),
         })
         .eq("id", checkoutOrder.id);
       if (orderErr) throw orderErr;
 
+      if (data.creditAmount > 0 && data.creditCustomer) {
+        const creditRes = await recordOrderCreditCharge({
+          customer: data.creditCustomer,
+          orderId: checkoutOrder.id,
+          orderNumber: checkoutOrder.order_number,
+          cashRegisterId: openRegisterId,
+          creditAmount: data.creditAmount,
+          notes: data.creditNotes,
+          createdBy: user?.id ?? null,
+        });
+        if (!creditRes.ok) {
+          toast.warning(
+            creditRes.missingTable
+              ? "Pedido cerrado, pero falta ejecutar setup-credit-module.sql en Supabase para registrar el crédito."
+              : `Pedido cerrado, pero no se pudo registrar en cartera: ${creditRes.error}`
+          );
+        }
+      }
+
       qc.invalidateQueries({ queryKey: ["orders"] });
       qc.invalidateQueries({ queryKey: ["sales-orders"] });
-      toast.success("Pedido cerrado y cobro registrado");
+      qc.invalidateQueries({ queryKey: ["credit-transactions"] });
+      qc.invalidateQueries({ queryKey: ["credit-balance"] });
+      toast.success(
+        data.creditAmount > 0 && data.creditCustomer
+          ? `Pedido cerrado y cargado a crédito de ${data.creditCustomer.name}`
+          : "Pedido cerrado y cobro registrado"
+      );
       setCheckoutOrder(null);
       setSelectedOrderId(null);
     } catch (err: any) {
@@ -235,6 +264,7 @@ export default function CounterPage() {
           consumedTotal={consumedTotal}
           closing={closing}
           tipRate={tipRate}
+          initialCustomerId={checkoutOrder?.customer_id}
           onConfirm={handleCheckout}
         />
       </div>
@@ -378,6 +408,7 @@ export default function CounterPage() {
         consumedTotal={consumedTotal}
         closing={closing}
         tipRate={tipRate}
+        initialCustomerId={checkoutOrder?.customer_id}
         onConfirm={handleCheckout}
       />
     </div>
