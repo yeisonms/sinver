@@ -225,7 +225,7 @@ export function ExpenseFormDialog({ open, onOpenChange, onSuccess }: ExpenseForm
                                 ))}
                             </SelectContent>
                         </Select>
-                        <p className="text-[10px] text-muted-foreground">Si seleccionas una caja abierta, este gasto se restará automáticamente del total físico esperado al momento del arqueo.</p>
+                        <p className="text-[10px] text-muted-foreground">Si el gasto se paga en Efectivo y seleccionas una caja abierta, se restará del efectivo físico esperado en el arqueo. Los gastos por transferencia se registran aparte.</p>
                     </div>
 
                     <div className="space-y-2">
