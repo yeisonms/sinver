@@ -18,6 +18,7 @@ interface Props {
   onChange: (value: CustomerSelection) => void;
   /** Si es false, solo permite elegir un cliente registrado o crear uno nuevo (obligatorio en Créditos). */
   allowUnregistered?: boolean;
+  defaultSearch?: string;
   placeholder?: string;
 }
 
@@ -25,6 +26,7 @@ export function CustomerCombobox({
   value,
   onChange,
   allowUnregistered = true,
+  defaultSearch = "",
   placeholder = "Seleccionar cliente...",
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -41,6 +43,9 @@ export function CustomerCombobox({
 
   useEffect(() => {
     if (open) {
+      if (!search && !value.customer && defaultSearch) {
+        setSearch(defaultSearch);
+      }
       setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [open]);

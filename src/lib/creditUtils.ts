@@ -272,3 +272,20 @@ export async function recordOrderCreditCharge(params: {
 
   return { ok: true };
 }
+
+/**
+ * Elimina los cargos de crédito (`type = 'charge'`) asociados a una orden
+ * (por ejemplo cuando cambia de Crédito a Efectivo/Transferencia o se anula),
+ * evitando dejar deuda fantasma en la cartera del cliente.
+ */
+export async function voidOrderCreditCharges(orderId: string): Promise<void> {
+  const { error } = await supabase
+    .from("credit_transactions" as any)
+    .delete()
+    .eq("order_id", orderId)
+    .eq("type", "charge");
+
+  if (error && !isMissingCreditTableError(error)) {
+    throw error;
+  }
+}

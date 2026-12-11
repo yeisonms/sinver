@@ -2,9 +2,16 @@ import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { format, startOfDay, endOfDay, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from "date-fns";
-import { CalendarIcon, Loader2, Printer, Filter, ArrowLeft } from "lucide-react";
+import { CalendarIcon, Loader2, Printer, Filter, ArrowLeft, FileSpreadsheet, ArrowLeftRight } from "lucide-react";
 import { printSaleSummary } from "@/lib/printableSummary";
+import {
+  computeSalesPaymentBreakdown,
+  exportSalesToExcel,
+  type OrderPaymentSlice,
+} from "@/lib/salesExport";
+import { ChangePaymentMethodDialog } from "@/components/restaurant/ChangePaymentMethodDialog";
 import { useRestaurantInfo } from "@/hooks/useRestaurantInfo";
+import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -20,7 +27,6 @@ import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
-  classifyPaymentMethod,
   getPaymentBadgeClasses,
   isMixedPaymentLabel,
   resolveOrderPaymentSplits,
@@ -63,7 +69,9 @@ const typeLabels: Record<string, string> = { mesa: "Mesas", domicilio: "Domicili
 
 export default function SalesTab() {
   const isMobile = useIsMobile();
+  const { role } = useAuth();
   const { info: restaurantInfo } = useRestaurantInfo();
+  const canChangePayment = role === "admin" || role === "subadmin";
   const now = new Date();
   const [hourFilter, setHourFilter] = useState("hora_cierre");
   const [turnoFilter, setTurnoFilter] = useState("all");
@@ -79,6 +87,7 @@ export default function SalesTab() {
   const [paymentFilter, setPaymentFilter] = useState("all");
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [changePaymentOpen, setChangePaymentOpen] = useState(false);
 
   const { from, to } = buildDateRange(periodType, dailyDay, dailyMonth, dailyYear, customFrom, customTo);
 
@@ -128,40 +137,41 @@ export default function SalesTab() {
   const profileMap = useMemo(() => Object.fromEntries(profiles.map((p) => [p.id, p.full_name])), [profiles]);
   const tableMap = useMemo(() => Object.fromEntries(tables.map((t) => [t.id, t.name])), [tables]);
 
-  const closedOrderIdsKey = useMemo(
-    () =>
-      orders
-        .filter((o) => ["cerrado", "entregado"].includes(o.status))
-        .map((o) => o.id)
-        .sort()
-        .join(","),
-    [orders]
-  );
+  const orderIds = useMemo(() => orders.map((o) => o.id), [orders]);
 
-  const { data: salesPayments = [] } = useQuery({
-    queryKey: ["sales-payments", from.toISOString(), to.toISOString(), closedOrderIdsKey],
+  const { data: ordersPayments = [] } = useQuery<OrderPaymentSlice[]>({
+    queryKey: ["sales-orders-payments", orderIds],
+    enabled: orderIds.length > 0,
     queryFn: async () => {
-      const ids = closedOrderIdsKey ? closedOrderIdsKey.split(",") : [];
-      if (ids.length === 0) return [];
-      const { data, error } = await supabase
-        .from("payments")
-        .select("order_id, amount, method")
-        .in("order_id", ids);
-      if (error) throw error;
-      return (data ?? []) as { order_id: string; amount: number; method: string | null }[];
+      const results: OrderPaymentSlice[] = [];
+      for (let i = 0; i < orderIds.length; i += 200) {
+        const chunk = orderIds.slice(i, i + 200);
+        const { data, error } = await supabase
+          .from("payments")
+          .select("order_id, method, amount")
+          .in("order_id", chunk);
+        if (error) throw error;
+        results.push(...((data ?? []) as OrderPaymentSlice[]));
+      }
+      return results;
     },
-    enabled: closedOrderIdsKey.length > 0,
+    refetchOnMount: "always",
+    staleTime: 0,
   });
 
   const paymentsByOrderId = useMemo(() => {
-    const map = new Map<string, { method: string | null; amount: number }[]>();
-    for (const p of salesPayments) {
+    const grouped: Record<string, OrderPaymentSlice[]> = {};
+    for (const p of ordersPayments) {
       if (!p.order_id) continue;
-      if (!map.has(p.order_id)) map.set(p.order_id, []);
-      map.get(p.order_id)!.push({ method: p.method, amount: Number(p.amount) || 0 });
+      if (!grouped[p.order_id]) grouped[p.order_id] = [];
+      grouped[p.order_id].push({
+        order_id: p.order_id,
+        method: p.method,
+        amount: Number(p.amount) || 0,
+      });
     }
-    return map;
-  }, [salesPayments]);
+    return grouped;
+  }, [ordersPayments]);
 
   const filtered = useMemo(() => {
     let result = orders;
@@ -180,11 +190,13 @@ export default function SalesTab() {
       );
     }
     if (paymentFilter !== "all") {
-      const target = paymentFilter.toLowerCase();
+      const needle = paymentFilter.toLowerCase();
       result = result.filter((o) => {
-        if (o.payment_method?.toLowerCase() === target) return true;
-        const splits = paymentsByOrderId.get(o.id);
-        return splits ? splits.some((s) => s.method?.toLowerCase() === target) : false;
+        const orderSplits = paymentsByOrderId[o.id];
+        if (orderSplits && orderSplits.length > 0) {
+          return orderSplits.some((p) => p.method?.toLowerCase() === needle);
+        }
+        return o.payment_method?.toLowerCase() === needle;
       });
     }
     return result;
@@ -194,34 +206,10 @@ export default function SalesTab() {
     const count = filtered.length;
     const totalMoney = filtered.reduce((s, o) => s + o.total_amount, 0);
     const totalPeople = filtered.reduce((s, o) => s + (o.diner_count ?? 0), 0);
-    let efectivo = 0;
-    let transferencia = 0;
-    let credito = 0;
-    for (const o of filtered) {
-      if (!["cerrado", "entregado"].includes(o.status)) continue;
-      const orderPays = paymentsByOrderId.get(o.id);
-      if (orderPays && orderPays.length > 0) {
-        // Si el filtro es por un método específico, sumar solo ese método o todos los del pedido según corresponda
-        const tipToDiscount = Number(o.tip_amount) || 0;
-        const sumPays = orderPays.reduce((acc, p) => acc + p.amount, 0);
-        const ratio =
-          sumPays > 0 && tipToDiscount > 0 && Math.round(sumPays) === Math.round(o.total_amount + tipToDiscount)
-            ? o.total_amount / sumPays
-            : 1;
-        for (const p of orderPays) {
-          const val = Math.round(p.amount * ratio);
-          const cat = classifyPaymentMethod(p.method);
-          if (cat === "efectivo") efectivo += val;
-          else if (cat === "credito") credito += val;
-          else transferencia += val;
-        }
-      } else {
-        const cat = classifyPaymentMethod(o.payment_method);
-        if (cat === "efectivo") efectivo += o.total_amount;
-        else if (cat === "credito") credito += o.total_amount;
-        else transferencia += o.total_amount;
-      }
-    }
+    const { efectivo, transferencia, credito } = computeSalesPaymentBreakdown(
+      filtered,
+      paymentsByOrderId
+    );
     return {
       count,
       avgSale: count ? totalMoney / count : 0,
@@ -235,6 +223,28 @@ export default function SalesTab() {
   }, [filtered, paymentsByOrderId]);
 
   const selectedOrder = filtered.find((o) => o.id === selectedOrderId);
+
+  const { data: orderPayments = [] } = useQuery<
+    { id: string; method: string; amount: number; cash_register_id: string | null }[]
+  >({
+    queryKey: ["sales-order-payments", selectedOrderId],
+    queryFn: async () => {
+      if (!selectedOrderId) return [];
+      const { data, error } = await supabase
+        .from("payments")
+        .select("id, method, amount, cash_register_id")
+        .eq("order_id", selectedOrderId)
+        .order("created_at", { ascending: true });
+      if (error) throw error;
+      return (data ?? []) as {
+        id: string;
+        method: string;
+        amount: number;
+        cash_register_id: string | null;
+      }[];
+    },
+    enabled: !!selectedOrderId,
+  });
 
   const { data: orderItems = [], isLoading: loadingItems } = useQuery({
     queryKey: ["order-items", selectedOrderId],
@@ -283,7 +293,7 @@ export default function SalesTab() {
   const handlePrintSelectedOrder = () => {
     if (!selectedOrder) return;
     const staffId = selectedOrder.delivery_person_id || selectedOrder.waiter_id;
-    const orderPays = paymentsByOrderId.get(selectedOrder.id);
+    const orderPays = paymentsByOrderId[selectedOrder.id];
     const splits =
       orderPays && orderPays.length > 1
         ? resolveOrderPaymentSplits(selectedOrder, orderPays, true)
@@ -424,11 +434,11 @@ export default function SalesTab() {
               { label: "Tipo", value: typeLabels[selectedOrder.type] ?? selectedOrder.type },
               { label: "Estado", value: statusLabel(selectedOrder.status) },
               { label: "Medio de pago", value: selectedOrder.payment_method ?? "—" },
-              ...(paymentsByOrderId.get(selectedOrder.id) &&
-              paymentsByOrderId.get(selectedOrder.id)!.length > 1
+              ...(paymentsByOrderId[selectedOrder.id] &&
+              paymentsByOrderId[selectedOrder.id].length > 1
                 ? resolveOrderPaymentSplits(
                     selectedOrder,
-                    paymentsByOrderId.get(selectedOrder.id),
+                    paymentsByOrderId[selectedOrder.id],
                     true
                   ).map((s) => ({
                     label: `↳ ${s.method}`,
@@ -446,10 +456,13 @@ export default function SalesTab() {
                     ? profileMap[selectedOrder.waiter_id]
                     : "") ?? "",
               },
+              ...(selectedOrder.general_notes
+                ? [{ label: "Notas", value: selectedOrder.general_notes }]
+                : []),
             ].map((row) => (
               <div key={row.label} className="flex items-start">
                 <span className="text-xs text-muted-foreground w-24 shrink-0">{row.label}</span>
-                <span className="text-xs font-medium text-foreground">{row.value}</span>
+                <span className="text-xs font-medium text-foreground break-words min-w-0">{row.value}</span>
               </div>
             ))}
           </div>
@@ -476,9 +489,23 @@ export default function SalesTab() {
           </div>
         </div>
       </ScrollArea>
-      <div className="border-t border-border px-4 py-3 flex justify-between items-center bg-muted/30">
-        <span className="text-xs text-muted-foreground">Total:</span>
-        <span className="text-base font-bold text-foreground">${selectedOrder.total_amount.toLocaleString()}</span>
+      <div className="border-t border-border px-4 py-3 space-y-2.5 bg-muted/30">
+        <div className="flex justify-between items-center">
+          <span className="text-xs text-muted-foreground">Total:</span>
+          <span className="text-base font-bold text-foreground">${selectedOrder.total_amount.toLocaleString()}</span>
+        </div>
+        {canChangePayment && ["cerrado", "entregado"].includes(selectedOrder.status) && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setChangePaymentOpen(true)}
+            className="w-full h-8 text-xs gap-1.5 border-amber-400 text-amber-800 hover:bg-amber-50 hover:text-amber-900"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+            Cambiar Método de Pago
+          </Button>
+        )}
       </div>
     </>
   ) : (
@@ -593,6 +620,27 @@ export default function SalesTab() {
         <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-card">
           <h1 className="text-sm font-bold tracking-tight uppercase text-foreground">Ventas</h1>
           <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs gap-1.5"
+              disabled={filtered.length === 0}
+              onClick={() => {
+                const periodLabel = `${format(from, "yyyy-MM-dd")}_a_${format(to, "yyyy-MM-dd")}`;
+                exportSalesToExcel({
+                  orders: filtered,
+                  profileMap,
+                  tableMap,
+                  periodLabel,
+                  businessName: restaurantInfo?.restaurant_name,
+                  paymentsByOrderId,
+                });
+                toast.success(`Exportadas ${filtered.length} venta(s) a Excel`);
+              }}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-700" />
+              Exportar Excel
+            </Button>
             {/* Mobile filter toggle */}
             {isMobile && (
               <Button
@@ -682,6 +730,14 @@ export default function SalesTab() {
           </SheetContent>
         </Sheet>
       )}
+      {/* Modal de cambio de método de pago */}
+      <ChangePaymentMethodDialog
+        open={changePaymentOpen}
+        onOpenChange={setChangePaymentOpen}
+        order={selectedOrder ?? null}
+        existingPayments={orderPayments}
+        paymentMethods={paymentMethods}
+      />
     </div>
   );
 }
